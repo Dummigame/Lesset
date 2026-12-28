@@ -29,6 +29,13 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(libimgui)
 
 FetchContent_Declare(
+    libimplot3d
+    GIT_REPOSITORY https://github.com/brenocq/implot3d.git
+    GIT_TAG main
+)
+FetchContent_MakeAvailable(libimplot3d)
+
+FetchContent_Declare(
     libimplot
     GIT_REPOSITORY https://github.com/epezent/implot
     GIT_TAG master
@@ -54,7 +61,11 @@ add_library(implot STATIC
     ${libimplot_SOURCE_DIR}/implot.cpp ${libimplot_SOURCE_DIR}/implot_items.cpp
 )
 
+add_library(implot3d STATIC
+    ${libimplot3d_SOURCE_DIR}/implot3d.cpp ${libimplot3d_SOURCE_DIR}/implot3d_items.cpp)
+
 target_include_directories(implot PRIVATE ${libimgui_SOURCE_DIR})
+target_include_directories(implot3d PRIVATE ${libimgui_SOURCE_DIR})
 
 target_include_directories(imgui PUBLIC ${libimgui_SOURCE_DIR} ${libglfw_SOURCE_DIR}/include)
 
@@ -69,6 +80,7 @@ target_include_directories(Lesset PRIVATE
         ${libimgui_SOURCE_DIR}/backends
         ${libimgui_SOURCE_DIR}/misc/cpp
         ${libimplot_SOURCE_DIR}
+        ${libimplot3d_SOURCE_DIR}
         ${libglfw_SOURCE_DIR}/include
 )
-target_link_libraries(Lesset ${LIBRARIES} imgui glfw implot nfd)
+target_link_libraries(Lesset ${LIBRARIES} imgui glfw implot implot3d nfd)

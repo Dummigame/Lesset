@@ -1,22 +1,22 @@
 #ifndef LESSET
     #include "lesset.hpp"
 #endif
+#include <boost/unordered/concurrent_flat_map.hpp>
+// #include <unordered_set>
 
 namespace globals
 {
     inline std::ostringstream oss;
     inline lessetB::Options options;
 
-    inline std::unordered_map<std::string,std::string> userVariables;
-
-    inline std::pair<std::vector<double>,std::vector<double>> points;
+    inline std::pair<std::vector<double>,std::pair<std::vector<double>,std::vector<double>>> points;
 
     inline std::string ans;
     inline std::string errorMessage;
     inline std::string separator="'";
     inline bool error{};
 
-    inline bool passedCalculationsFile{};
+    inline bool reportErrors{};
     inline bool passedInAsArg{};
 
     inline bool useDecimalComma{};
@@ -35,11 +35,11 @@ namespace globals
     {
         {"<<",    lessetB::tokenType::BINARYOP},
         {">>",    lessetB::tokenType::BINARYOP},
-        {"B|",    lessetB::tokenType::BINARYOP},
+        {"||",    lessetB::tokenType::BINARYOP},
         {"B!",    lessetB::tokenType::UNARYOP},
         {"~",    lessetB::tokenType::UNARYOP},
         {"NOT",    lessetB::tokenType::UNARYOP},
-        {"&",    lessetB::tokenType::BINARYOP},
+        {"&&",    lessetB::tokenType::BINARYOP},
         {"^^",    lessetB::tokenType::BINARYOP},
 
         {"+",    lessetB::tokenType::BINARYOP},
@@ -181,6 +181,8 @@ namespace globals
         {"round", lessetB::tokenType::FUNCTION},
         {"sat", lessetB::tokenType::FUNCTION},
         {"ReLU", lessetB::tokenType::FUNCTION},
+        // very buggy outside graphing
+        // {"GELU", lessetB::tokenType::FUNCTION},
         {"sstep", lessetB::tokenType::FUNCTION},
         {"lgamma", lessetB::tokenType::FUNCTION},
         {"gamma", lessetB::tokenType::FUNCTION},
@@ -246,7 +248,23 @@ namespace globals
         {"if", lessetB::tokenType::IF},
         {"round", lessetB::tokenType::ROUND},
         {"trunc", lessetB::tokenType::TRUNC},
+        {"length", lessetB::tokenType::LIST_LENGTH},
+        {"atan2^2", lessetB::tokenType::ATAN2_SQUARED},
+        {"lerp", lessetB::tokenType::LERP},
+        {"spline", lessetB::tokenType::SPLINE},
+
+        // List functions
+        {"list", lessetB::tokenType::LIST_FN},
+        {"repeat", lessetB::tokenType::REPEAT},
+        {"sort", lessetB::tokenType::SORT},
+        {"shuffle", lessetB::tokenType::SHUFFLE},
+        {"unique", lessetB::tokenType::UNIQUE},
+        {"foreach", lessetB::tokenType::FOREACH},
     };
+
+    inline bool oneIndexing{};
+
+    inline std::unordered_map<std::string,std::string> userVariables;
 
     inline std::unordered_map<std::string, lessetB::Operation> userOperations
     {
@@ -267,6 +285,18 @@ namespace globals
     {
 
     };
+
+    inline std::unordered_map<std::string, lessetB::List> userLists
+    {
+
+    };
+
+
+    inline boost::unordered::concurrent_flat_map<std::string, lessetB::List> tempLists
+    {
+
+    };
+
     inline size_t functionCallID{};
     inline std::vector<std::unordered_map<std::string,std::string>> fnCallParams; // Stores arguments for function calls.
 
@@ -345,8 +375,8 @@ namespace globals
         // {"1.6605390666e-27","ma" },
         // {"8.31446261815","R" },
         // {"6.02214076e+23","Na" },
-        {"Not a Number","Not a Number"},
-        {"nan","Not a Number"},
+        // {"Not a Number","Not a Number"},
+        {"nan","nan"},
         {"true","true"},
         {"false","false"},
     };
@@ -376,41 +406,47 @@ namespace globals
         {"AROUND" , "≈"},
     };
 
-    const std::unordered_map<std::string, std::string> valueToConstantLenient
-    {
-        { "1.42", "√2"},
-        {"1.73", "√3"},
-        { "2.71","ℯ"},
-        { "3.14","π"},
-        { "1.57","π/2"},
-        { "6.28","τ"},
-        { "1.62","φ"},
-        { "0.58","γ"},
-        { "2.9979e+8","c"},
-        { "6.6743e-11","G"},
-        { "9.81","g"},
-        {"5.670374419e-08","o" },
-        {"1.380649e-23","k" },
-        {"6.62607015e-34","h" },
-        {"inf","∞" },
-        {"-inf","-∞" },
-        {"2.2e-18","H0" },
-        {"5.9722e+24","me" },
-        {"1.602176634e-19","ec" },
-        {"376.73","Z0" },
-        {"1.25663706212e-06","U0" },
-        {"8.8541878128e-12","E0" },
-        {"1.6605390666e-27","ma" },
-        {"8.31","R" },
-        {"6.02214076e+23","Na" },
-        {"Not a Number","Not a Number"},
-        {"nan","Not a Number"},
-        {"true","true"},
-        {"false","false"},
-    };
-
 
     size_t threadCount{std::thread::hardware_concurrency()};
+
+    // const std::unordered_set<std::string> bannedNames
+    // {
+    //     ",",
+    //     ".",
+    //     "#",
+    //     "[",
+    //     "]",
+    //     "{",
+    //     "}",
+    //     "\\",
+    //     "'",
+    //     ";",
+    //     "|",
+    // };
+
+    // Characters that cannot be used in names.
+    constexpr std::string bannedNameChars{"\n\t,.#()[]{}\\';|"};
+    // const std::unordered_set<char> bannedNameChars
+    // {
+    //     '\n',
+    //     '\t',
+    //     ',',
+    //     '.',
+    //     '#',
+    //     '(',
+    //     ')',
+    //     '[',
+    //     ']',
+    //     '{',
+    //     '}',
+    //     '\\',
+    //     '\'',
+    //     ';',
+    //     '|',
+    //     '?',
+    //     ' ',
+    //     '@',
+    // };
 
     const std::unordered_map<std::string, lessetB::pass> opToPriority
     {
@@ -419,8 +455,8 @@ namespace globals
         {"<=>", lessetB::SPACESHIP},
         {"<<",    lessetB::BITWISE0},
         {">>",    lessetB::BITWISE0},
-        {"B|",    lessetB::BITWISE1},
-        {"&",    lessetB::BITWISE1},
+        {"||",    lessetB::BITWISE1},
+        {"&&",    lessetB::BITWISE1},
         {"~",    lessetB::NOT},
         {"^^",    lessetB::BITWISE2},
         {"+",    lessetB::ADDITION},
@@ -584,6 +620,7 @@ namespace globals
         BITWISE_NOT,
         SPACESHIP,
         NOT,
+        GELU,
 
 
     };
@@ -600,8 +637,8 @@ namespace globals
         {"<=>", SPACESHIP},
         {">>", SHIFT_RIGHT},
         {"<<", SHIFT_LEFT},
-        {"&", BITWISE_AND},
-        {"B|",BITWISE_OR},
+        {"&&", BITWISE_AND},
+        {"||",BITWISE_OR},
         {"^^",BITWISE_XOR},
         {"+",    ADD},
         {"*",    MULTIPLY},
@@ -692,6 +729,7 @@ namespace globals
         {"round", ROUND},
         {"sat", SAT},
         {"ReLU", RELU},
+        {"GELU", GELU},
         {"sstep", SSTEP},
         {"lgamma", LGAMMA},
         {"gamma", GAMMA},
@@ -741,4 +779,4 @@ namespace globals
 
     };
 
-}; // Namespace globals
+};

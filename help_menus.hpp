@@ -1,6 +1,9 @@
+#include <cmath>
 #include<imgui.h>
+#include<imgui_stdlib.h>
 #include<string>
 #include<random>
+#include <variant>
 
 #ifndef LESSET
     #include"lesset.hpp"
@@ -10,6 +13,195 @@
 #endif
 
 
+
+#ifndef MAIN_FILE
+// This code is not dry
+int g_graphResolution{2};
+bool g_showAxes{true};
+bool g_showLimits{true};
+bool g_markSpecialPoints{true};
+bool g_formatInput{true};
+enum class symbolCreationError : char8_t
+{
+    OKAY,
+    BAD_SIGNATURE,
+    BAD_DEFINITION,
+    BAD_NAME,
+    DOUBLED_CUSTOM_NAME,
+    BAD_PARAMS,
+    NONE,
+};
+#endif
+
+inline symbolCreationError addList(lessetB::CustomSymbols &customSymbols, std::string &name)
+{
+    if(!lessetB::isValidName(name,false)) return symbolCreationError::BAD_NAME;
+    if(customSymbols.m_operations.contains(name) || customSymbols.m_variables.contains(name)) return symbolCreationError::DOUBLED_CUSTOM_NAME;
+    std::vector<std::string> v;
+    customSymbols.m_lists.emplace(name,v);
+    return symbolCreationError::OKAY;
+
+}
+
+int formatInput(std::string &eq, const lessetB::CustomSymbols &customSymbols, formatterFlags flags);
+inline void listMenu(lessetB::CustomSymbols &ctx, const lessetB::Options &options)
+{
+    const auto &io = ImGui::GetIO();
+    if(ImGui::BeginMenu("Lists"))
+    {
+        if(ImGui::BeginMenu("Let"))
+        {
+            static std::string message;
+            static std::string newName;
+            static symbolCreationError err{symbolCreationError::NONE};
+            ImGui::SetNextItemWidth(fmin(fmax(ImGui::CalcTextSize(newName.c_str()).x + 30, 60), io.DisplaySize.x / 1.5));
+            ImGui::InputText("Name", &newName);
+            if(ImGui::Button("Add List"))
+            {
+                message= std::format("Created list {}", newName);
+                err = addList(ctx,newName);
+            }
+
+            switch(err)
+            {
+                case symbolCreationError::BAD_NAME: ImGui::Text("Cannot use this name."); break;
+                case symbolCreationError::DOUBLED_CUSTOM_NAME: ImGui::Text("Cannot duplicate name."); break;
+                case symbolCreationError::OKAY: ImGui::Text("%s", message.c_str()); break;
+                default: break;
+            }
+
+
+            ImGui::EndMenu();
+        }
+        if(!ctx.m_lists.empty())
+        {
+            if(ImGui::BeginMenu("Show"))
+            {
+                for(auto &list : ctx.m_lists)
+                {
+                    if(ImGui::BeginMenu(list.first.c_str()))
+                    {
+                        if(ImGui::Button("+",ImVec2(ROW_HEIGHT, ROW_HEIGHT))) list.second.m_values.emplace_back("(0,0)");
+                        ImGui::SameLine();
+                        if(list.second.m_values.size()>0)
+                        {
+                            bool clear{};
+                            if(ImGui::Button("×",ImVec2(ROW_HEIGHT, ROW_HEIGHT))) clear=true;
+                            ImGui::SetItemTooltip("Clear the list.");
+                            ImGui::SameLine();
+                            ImGui::Text("%zu Element%s",list.second.m_values.size(),list.second.m_values.size()!=1 ? "s" : "");
+                            if(clear)list.second.m_values.clear();
+                        }
+                        else if(ImGui::Button("×",ImVec2(ROW_HEIGHT, ROW_HEIGHT)))
+                        {
+                            ctx.m_lists.erase(list.first);
+                            ImGui::EndMenu();
+                            break;
+                        }
+                        ImGui::SetItemTooltip("Erase the list.");
+                        static std::vector<std::string> equations;
+                        if(ImGui::BeginMenu("Expression"))
+                        {
+                            static std::array<float,3> minMaxStep{0,5,1};
+                            static std::string sequenceEquation="x";
+                            ImGui::DragFloat3("Min/Max/Step", minMaxStep.data(),1,-INFINITY,INFINITY);
+                            if(ImGui::InputText("Expression",&sequenceEquation) && g_formatInput) formatInput(sequenceEquation, ctx,g_formatterFlags);
+                            ImGui::SetItemTooltip("An equation, x is substituted with numbers generated from the bounds specified above.\nIf your calculation returns a list, that is saved in place of the sequence.");
+                            if((minMaxStep[1]-minMaxStep[0])/minMaxStep[2]>10000) ImGui::Text("Bad sequence bounds! (Cannot generate over 10000 elements)");
+                            else if((minMaxStep[1]-minMaxStep[0])/minMaxStep[2]<0) ImGui::Text("Bad sequence bounds! (Less than 0 steps)");
+                            else if(minMaxStep[2]==0) ImGui::Text("Bad sequence bounds! (Step size is 0)");
+                            else if(ImGui::Button("Fill List Using Expression"))
+                            {
+                                boost::multiprecision::cpp_complex<lessetB::maxPrecision> current=minMaxStep[0];
+                                size_t oldSize{list.second.m_values.size()};
+                                lessetB::setupContext(options, ctx,false);
+                                list.second.m_values.clear();
+                                list.second.m_values.shrink_to_fit();
+                                lessetB::setupContext(options, ctx, false);
+                                auto tokens = lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(sequenceEquation)));
+                                auto res = lessetB::calculation(tokens, current);
+                                equations.clear();
+                                if(std::holds_alternative<lessetB::List>(res))
+                                {
+                                    list.second=std::get<lessetB::List>(res);
+                                }
+                                else
+                                {
+                                    list.second.m_values.reserve(ceil((minMaxStep[1]-minMaxStep[0])/minMaxStep[2]));
+                                    while (current.real()<=minMaxStep[1])
+                                    {
+                                        res = lessetB::calculation(tokens, current);
+                                        auto num = std::get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res);
+                                        current+=minMaxStep[2];
+                                        if(num.imag()!=0)
+                                            list.second.m_values.emplace_back(num.str());
+                                        else list.second.m_values.emplace_back("("+num.str()+",0)");
+                                    }
+                                }
+
+
+                            }
+                            ImGui::EndMenu();
+                        }
+                        ImGui::Separator();
+
+                        equations.resize(list.second.m_values.size());
+                        for(size_t i{}; i<list.second.m_values.size(); i++)
+                        {
+                            // graphNum asDbl{list.second.get<graphNum>(i)};
+                            // float real = asDbl.real();
+                            // float imag = asDbl.imag();
+                            auto asNum = list.second.get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(i);
+                            std::string old = equations[i];
+                            // if(equations[i].empty())
+                            size_t extraWidth = floor(log10(fmax(static_cast<double>(list.second.m_values.size())-1,1)))*10;
+                            if(ImGui::Button(std::string("["+std::to_string(i+lessetB::globals::oneIndexing)+"]").c_str(),ImVec2(ROW_HEIGHT+extraWidth, ROW_HEIGHT))) list.second.m_values.erase(list.second.m_values.begin()+i);
+                            ImGui::SetItemTooltip("Erase this element.");
+                            ImGui::SameLine();
+                            ImGui::SetNextItemWidth(180);
+                            if(ImGui::InputText(("##"+list.first+std::to_string(i)).c_str(),&equations[i]))
+                            {
+                                if(g_formatInput) formatInput(equations[i], ctx,g_formatterFlags);
+                                if(!equations[i].empty())
+                                {
+                                    auto tokens = lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(equations[i])));
+                                    auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(tokens, NAN);
+                                    if(std::holds_alternative<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res))
+                                    {
+                                        auto num = std::get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res);
+                                        if(num.imag()==0) list.second.m_values[i]='('+num.str(lessetB::maxPrecision)+",0)";
+                                        else list.second.m_values[i]=num.str(lessetB::maxPrecision);
+                                    }
+                                }
+                                else equations[i]=old;
+                                equations[i]=lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+((asNum.imag()>=0 || asNum.imag()!=asNum.imag()) ? "+" : "")+lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+"*i";
+                                if(g_formatInput) formatInput(equations[i], ctx, g_formatterFlags);
+                            }
+                            if(equations[i].empty())
+                            {
+                                equations[i]=lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+((asNum.imag()>=0 || asNum.imag()!=asNum.imag()) ? "+" : "")+lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+"*i";
+                                if(g_formatInput) formatInput(equations[i], ctx, g_formatterFlags);
+                            }
+                            // ImGui::SameLine();
+                            // ImGui::Text("+");
+                            // ImGui::SameLine();
+                            // ImGui::SetNextItemWidth(60);
+                            // if(ImGui::DragFloat(("i###"+std::to_string(i)).c_str(),&imag)) list.second.m_values[i]='('+std::to_string(asDbl.real())+','+std::to_string(imag)+')';
+
+                            // ImGui::Text("i");
+                            if(i+1<list.second.m_values.size())
+                                ImGui::Separator();
+                        }
+                        ImGui::EndMenu();
+                    }
+                }
+                ImGui::EndMenu();
+            }
+        }
+        ImGui::EndMenu();
+    }
+    return;
+}
 
 inline void displayCommonHelpMenu(std::string &equation)
 {
@@ -29,7 +221,7 @@ inline void displayCommonHelpMenu(std::string &equation)
     ImGui::SetItemTooltip("Log with base ℯ.");
 
     if(ImGui::MenuItem("log()")) equation.append("log(base, value)");
-    ImGui::SetItemTooltip("Generic log function, base on the left, expression right.\nMay be called with one argument for log10(expr).");
+    ImGui::SetItemTooltip("Generic log function, base on the left, expression right.\nMay be called with one argument for log10(ex).");
 
     if(ImGui::MenuItem("abs")) equation.append("abs");
     ImGui::SetItemTooltip("Absolute value as a function.");
@@ -162,12 +354,12 @@ inline void displayCalculusHelpMenu(std::string &equation)
     ImGui::SetItemTooltip("Log with base ℯ.");
 
     if(ImGui::MenuItem("log()")) equation.append("log(base,value)");
-    ImGui::SetItemTooltip("Generic log function, base on the left, expression right.\nMay be called with one argument for log10(expr).");
+    ImGui::SetItemTooltip("Generic log function, base on the left, expression right.\nMay be called with one argument for log10(ex).");
 
-    if(ImGui::MenuItem("diff()")) equation.append("diff(expr)");
+    if(ImGui::MenuItem("diff()")) equation.append("diff(ex)");
     ImGui::SetItemTooltip("Approximates a derivative. Takes one argument.");
 
-    // if(ImGui::MenuItem("sum()")) equation.append("sum(expr, min, max)");
+    // if(ImGui::MenuItem("sum()")) equation.append("sum(ex, min, max)");
     // ImGui::SetItemTooltip("Like Σ. Argument 1 is an expression (which may contain n), Argument 2 is minimum n, Argument 3 is maximum n\nWarning:
     // this function is comically slow.");
 
@@ -188,7 +380,7 @@ inline void displayNumberTheoryHelpMenu(std::string &equation)
     if(ImGui::MenuItem("round")) equation.append("round");
     ImGui::SetItemTooltip("Rounds number to nearest integer.");
 
-    if(ImGui::MenuItem("round()")) equation.append("round(expr, decimal places)");
+    if(ImGui::MenuItem("round()")) equation.append("round(ex, decimal places)");
     ImGui::SetItemTooltip("Rounds number to however many decimal places specified.");
 
     if(ImGui::MenuItem("bround")) equation.append("bround");
@@ -203,7 +395,7 @@ inline void displayNumberTheoryHelpMenu(std::string &equation)
     if(ImGui::MenuItem("trunc")) equation.append("trunc");
     ImGui::SetItemTooltip("Truncates number to nearest integer closer to 0.");
 
-    if(ImGui::MenuItem("trunc()")) equation.append("trunc(expr, decimal places)");
+    if(ImGui::MenuItem("trunc()")) equation.append("trunc(ex, decimal places)");
     ImGui::SetItemTooltip("Truncates number to however many decimal places specified.");
 
     if(ImGui::MenuItem("abs")) equation.append("abs");
@@ -215,7 +407,7 @@ inline void displayNumberTheoryHelpMenu(std::string &equation)
     if(ImGui::MenuItem("sign")) equation.append("sign");
     ImGui::SetItemTooltip("Returns sign of input. N<0 => -1, 0 => 0, N>0 => 1");
 
-    if(ImGui::MenuItem("gcf()")) equation.append("gcf(round )");
+    if(ImGui::MenuItem("gcf()")) equation.append("gcf(round ");
     ImGui::SetItemTooltip("Calculates the greatest common factor, takes multiple arguments.\nWill cause extreme output for numbers with many decimal "
                           "places.\nInputs will be rounded when graphing.");
 
@@ -261,10 +453,10 @@ inline void displayStatisticsHelpMenu(std::string &equation)
 inline void displayComplexHelpMenu(std::string &equation)
 {
     if(ImGui::MenuItem("real")) equation.append("real");
-    ImGui::SetItemTooltip("Returns real part of input.");
+    ImGui::SetItemTooltip("Returns real part of input. (Re)");
 
     if(ImGui::MenuItem("imag")) equation.append("imag");
-    ImGui::SetItemTooltip("Returns imaginary part of input as a real number.");
+    ImGui::SetItemTooltip("Returns imaginary part of input as a real number. (Im)");
 
     if(ImGui::MenuItem("arg")) equation.append("arg");
     ImGui::SetItemTooltip("Counter-clockwise angle from positive real axis to line from origin to complex number.");
@@ -278,10 +470,42 @@ inline void displayComplexHelpMenu(std::string &equation)
     ImGui::EndMenu();
 }
 
+inline void displayListHelpMenu(std::string &equation)
+{
+    if(ImGui::MenuItem("list()")) equation.append("list()");
+    ImGui::SetItemTooltip("Returns a list from its arguments. You can use this to combine lists.");
+
+    if(ImGui::MenuItem("length()")) equation.append("length(list)");
+    ImGui::SetItemTooltip("Returns the length of a list.");
+
+    if(ImGui::MenuItem("repeat()")) equation.append("repeat()");
+    ImGui::SetItemTooltip("Returns a list. For each pair of arguments, the first is repeated second times.\nExample: repeat(3, 2, 1, 4) = list(3, 3, 1, 1, 1, 1)");
+
+    if(ImGui::MenuItem("sort()")) equation.append("sort()");
+    ImGui::SetItemTooltip("Returns a list sorted by the real part of each argument.");
+
+    if(ImGui::MenuItem("shuffle()")) equation.append("shuffle()");
+    ImGui::SetItemTooltip("Returns a randomly shuffled list.");
+
+    if(ImGui::MenuItem("foreach()")) equation.append("foreach(name, ex, list)");
+    ImGui::SetItemTooltip("Applies an expression to each element in the list.\nArgument 1 is the name of the element. Argument 2 is the expression to be applied. Further arguments are the list.\nExample: foreach(b, sin b, 3, 5) -> [sin 3, sin 5]");
+
+    ImGui::EndMenu();
+}
+
 inline void displayMiscellaneousHelpMenu(std::string &equation)
 {
-    if(ImGui::MenuItem("inrange()")) equation.append("inrange()");
-    ImGui::SetItemTooltip("inrange(min,expr,max) -> min<expr<max");
+    if(ImGui::MenuItem("inRange()")) equation.append("inRange()");
+    ImGui::SetItemTooltip("inRange(min, ex, max) -> min < ex < max");
+
+    if(ImGui::MenuItem("lerp()")) equation.append("lerp(x, numbers)");
+    ImGui::SetItemTooltip("Interpolates linearly from a list, argument 1 is an expression to use for the interpolation.");
+
+    if(ImGui::MenuItem("spline()")) equation.append("spline(x, numbers)");
+    ImGui::SetItemTooltip("Creates a spline of cubic Bezier curves. Argument 1 is an expression to define progress along the curve.\n"
+                          "Each curve is defined using 4 points, although all curves besides the first use the last of the previous as their first.\n"
+                          "This is for making the spline continuous. You can add any number of curves you want, if your computer is up to the task.\n"
+                          "Each argument is treated like a point, where its real part is input for z, and imaginary for y (imaginary axis in 3D mode).");
 
     if(ImGui::MenuItem("rndsel()")) equation.append("rndsel()");
     ImGui::SetItemTooltip("Evaluates all inputs and returns a random one, takes multiple arguments.");
@@ -376,10 +600,10 @@ inline void displayLogicHelpMenu(std::string &equation)
         if(ImGui::MenuItem("~")) equation.append("~");
         ImGui::SetItemTooltip("Bitwise not. (B!)");
 
-        if(ImGui::MenuItem("B|")) equation.append("B|");
+        if(ImGui::MenuItem("||")) equation.append("||");
         ImGui::SetItemTooltip("Bitwise or.");
 
-        if(ImGui::MenuItem("&")) equation.append("&");
+        if(ImGui::MenuItem("&&")) equation.append("&&");
         ImGui::SetItemTooltip("Bitwise and.");
 
         if(ImGui::MenuItem("^^")) equation.append("^^");
@@ -398,7 +622,7 @@ inline void displayScriptingHelpMenu()
     {
         if(ImGui::BeginMenu("let"))
         {
-            ImGui::Text("Let an expression be saved to a variable.\nMultiple assignments can be on one line.");
+            ImGui::Text("Let an expression be saved to a variable.");
             ImGui::EndMenu();
         }
 
@@ -420,6 +644,12 @@ inline void displayScriptingHelpMenu()
             ImGui::EndMenu();
         }
 
+        if(ImGui::BeginMenu("list"))
+        {
+            ImGui::Text("Create or set a list with elements from an expression.");
+            ImGui::EndMenu();
+        }
+
         if(ImGui::BeginMenu("color"))
         {
             ImGui::Text("Change a graph's color (new color as hex code). Use indices.\nExample pattern:\ngraph x\ncolor 0 = #A4FFF8CC\nIndices are "
@@ -431,6 +661,12 @@ inline void displayScriptingHelpMenu()
         {
             ImGui::Text("Run a block of commands only if an expression following 'IF' is true.\nEnd block with endIF, no nested IF statements are "
                         "supported.\nThis is not the same as if() in the calculator.");
+            ImGui::EndMenu();
+        }
+
+        if(ImGui::BeginMenu("undef"))
+        {
+            ImGui::Text("Undefine any custom symbol with the name following undef.");
             ImGui::EndMenu();
         }
 
@@ -558,7 +794,21 @@ inline void displayTechincalHelpMenu()
 {
     if(ImGui::BeginMenu("Technical"))
     {
-
+        if(ImGui::BeginMenu("Instances"))
+        {
+            ImGui::Text(
+                "An instance holds its own variables, sliders, lists, operators and functions.\nIt is recommended to run a script in its own instance.");
+            ImGui::EndMenu();
+        }
+        if(ImGui::BeginMenu("Scripting")) displayScriptingHelpMenu();
+        if(ImGui::BeginMenu("Notes"))
+        {
+            ImGui::Text(
+                "Variables have full precision, even if not all the digits are shown.\nFunctions and variables may share a name, using it with "
+                "parentheses is a function call!\nIn this case, it may be good to make your multiplication explicit.\n"
+                "This calculator uses floating point math. It is very precise, but not always exact.");
+            ImGui::EndMenu();
+        }
         if(ImGui::BeginMenu("Evaluation"))
         {
             ImGui::Text(
@@ -572,21 +822,6 @@ inline void displayTechincalHelpMenu()
                 "exception to this; if no\nsubexpression follows, like in sin 3x, one is formed on its own.\nsin 3x(2) -> sin(3x)*(2), sin -3x^2 - 2 "
                 "-> sin(-3x^2) - 2, don't get\nconfused by complex numbers written as (real,imag)\n\nRight-associative operators are evaluated after "
                 "left-associative ones in the same pass.");
-            ImGui::EndMenu();
-        }
-
-        if(ImGui::BeginMenu("Instances"))
-        {
-            ImGui::Text(
-                "An instance holds its own variables, sliders, operators and functions.\nIt is recommended to run a script in its own instance.");
-            ImGui::EndMenu();
-        }
-        if(ImGui::BeginMenu("Scripting")) displayScriptingHelpMenu();
-        if(ImGui::BeginMenu("Notes"))
-        {
-            ImGui::Text(
-                "Variables have full precision, even if not all the digits are shown.\nFunctions and variables may share a name, using the name with "
-                "parentheses following means you call the function!\nIn this case, it may be good to make your multiplication explicit.");
             ImGui::EndMenu();
         }
         ImGui::EndMenu();

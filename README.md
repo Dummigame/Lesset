@@ -2,21 +2,17 @@
 
 Calculator with...
 
-Order of operations! Constants! Variables! Sliders! 100 predefined functions! Custom Functions! Custom Operators! Table calculations! Graphing! Far too many decimal places of precision! Enough operators to make your head spin! Styling! Military grade scripting! Jank!
+Order of operations! Constants! Variables! Sliders! Lists! 110 predefined Functions! Custom Functions! Custom Operators! Table calculations! Graphing! Far too many decimal places of precision! Enough operators to make your head spin! Styling! Military grade scripting! Jank!
 
 <img src="/Assets/graphNew.png" height="75%" width="75%">
 
 To compile:
 
-- Install Vulkan headers, nativefiledialog-extended
-
-- Copy the contents of ImStyle/src into the source directory of Lesset (https://github.com/csprite/ImStyle) 
+- Install Vulkan, nativefiledialog-extended
 
 - Install the Boost C++ library https://www.boost.org/
 
 - Get a copy of NotoSansMathRegular
-
-- Get a copy of ImGui and ImPlot and put their folders (named "imgui" and "implot") into the parent directory of where you copied this repo
 
 - Check https://github.com/ocornut/imgui/blob/master/docs/FONTS.md#loading-font-data-embedded-in-source-code 
 
@@ -26,9 +22,11 @@ To compile:
 
 - Copy implot.cpp, implot_demo.cpp, implot_items.cpp and imgui_stdlib.cpp into the folder with main.cpp
 
-- Invoke cmake to build
+- Build using cmake
 
 - Pray it works lol
+
+The files imgui_styles.cpp and imgui_styles.h are vendored and slightly changed. [Repo](https://github.com/csprite/ImStyle)
 
 This readme probably still sucks.
 

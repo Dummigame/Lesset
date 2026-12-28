@@ -1,10 +1,12 @@
 /*
     This program is based off of the GLFW-Vulkan example for ImGui.
-    Look at the include paths below for some guidance on how you should structure things.
-    First bit of my code is at line 61
 */
-#include<bitset>
+#include <algorithm>
+#include <bitset>
+#include <boost/math/constants/constants.hpp>
+#include <boost/multiprecision/fwd.hpp>
 #include <cassert>
+#include <cstdint>
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
 #include <backends/imgui_impl_glfw.h>
@@ -27,6 +29,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <chrono>
+#include <implot3d.h>
+#include <implot3d_internal.h>
+#include <utility>
+#include <variant>
 
 #define GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_VULKAN
@@ -65,12 +71,39 @@ static ImGui_ImplVulkanH_Window g_MainWindowData;
 static uint32_t                 g_MinImageCount = 2;
 static bool                     g_SwapChainRebuild = false;
 
+#define MAIN_FILE
+
 enum class sliderAnimMode : uint8_t
 {
     TO_FRO,
     TO,
     TO_FRO_SMOOTH,
 };
+
+enum formatterFlags : uint8_t
+{
+    SPACES_FUNCTIONS=1<<0,
+    SPACES_PARENTHESES_INSIDE=1<<1,
+    SPACES_PARENTHESES_OUTSIDE=1<<2,
+    SPACES_ARGUMENT_SEPARATORS=1<<3,
+    UNICODE_SUBSTITUTION=1<<4,
+    CLOSE_PARENTHESES=1<<5,
+    ALL = SPACES_FUNCTIONS|SPACES_PARENTHESES_INSIDE|SPACES_PARENTHESES_OUTSIDE|SPACES_ARGUMENT_SEPARATORS|UNICODE_SUBSTITUTION|CLOSE_PARENTHESES,
+};
+
+enum class exportDataFlags : uint8_t
+{
+    NONE = 0,
+    VARIABLES = 1<<0,
+    LISTS = 1<<1,
+    OPERATORS = 1<<2,
+    FUNCTIONS = 1<<3,
+    HISTORY = 1<<4,
+    ALL = VARIABLES|LISTS|OPERATORS|FUNCTIONS|HISTORY,
+};
+inline exportDataFlags operator & (exportDataFlags lhs, exportDataFlags rhs) {return static_cast<exportDataFlags>(std::to_underlying(lhs)&std::to_underlying(rhs));}
+inline exportDataFlags operator | (exportDataFlags lhs, exportDataFlags rhs) {return static_cast<exportDataFlags>(std::to_underlying(lhs)|std::to_underlying(rhs));}
+inline exportDataFlags operator + (exportDataFlags lhs, exportDataFlags rhs) {return static_cast<exportDataFlags>(std::to_underlying(lhs)+std::to_underlying(rhs));}
 
 struct SliderData
 {
@@ -150,11 +183,14 @@ enum class symbolCreationError : char8_t
     BAD_NAME,
     DOUBLED_CUSTOM_NAME,
     BAD_PARAMS,
+    BAD_RESULT_TYPE,
+    NONE,
 };
 
 inline lessetB::Function getFnFromArgs(const std::string &def, std::string &sig, Instance &instance)
 {
-    if(lessetB::isEmptyEquation(def) || containsX(def,instance)) return {};
+    auto cleanDef =lessetB::cleanInput(lessetB::replaceUnicode(def));
+    if(lessetB::isEmptyEquation(cleanDef) || containsX(cleanDef,instance)) return {};
     std::string argName;
     std::vector<std::string> argNames;
     if(sig.find('(')==std::string::npos || sig.find(')')==std::string::npos) return {};
@@ -193,7 +229,7 @@ inline lessetB::Function getFnFromArgs(const std::string &def, std::string &sig,
             return {};
         }
     }
-    lessetB::Function fn{def,argNames,argNames.size()};
+    lessetB::Function fn{.definition=cleanDef,.argNames=argNames,.argc=argNames.size()};
     return fn;
 }
 
@@ -229,10 +265,10 @@ inline lessetB::Function getFnFromSignature(const std::string &sig, Instance &in
         }
     }
     if(!argName.empty()) argNames.emplace_back(argName);
-    if(std::any_of(argNames.begin(),argNames.end(),[](const auto &name)
+    if(std::ranges::any_of(argNames,[](const auto &name)
     {return lessetB::globals::symbols.contains(name) || lessetB::globals::multiArgFunctions.contains(name);})) return {};
 
-    lessetB::Function fn{sig.substr(sig.find('=')+1),argNames,argNames.size()};
+    lessetB::Function fn{.definition=sig.substr(sig.find('=')+1),.argNames=argNames,.argc=argNames.size()};
     return fn;
 }
 
@@ -264,7 +300,7 @@ inline symbolCreationError getOperationFromArgs(std::string &sig, const std::str
         char c=sig.at(i);
         if(!lessetB::isValidInput(c))
         {
-            sig.erase(i,1);
+            sig.erase(i--,1);
             continue;
         }
         if(c!=',') argName.push_back(c);
@@ -286,9 +322,9 @@ inline symbolCreationError getOperationFromArgs(std::string &sig, const std::str
         attribs=attribs&(lessetB::BINARY|lessetB::L_ASSOCIATIVE|lessetB::R_ASSOCIATIVE);
     }
     else if (attribs&lessetB::BINARY) attribs=lessetB::operatorAttributes(attribs-lessetB::BINARY);
-    for(std::string name : argNames)
+    for(const std::string& name : argNames)
     {
-        if(lessetB::globals::symbols.find(name)!=lessetB::globals::symbols.end() || lessetB::globals::multiArgFunctions.find(name)!=lessetB::globals::multiArgFunctions.end())
+        if(lessetB::globals::symbols.contains(name) || lessetB::globals::multiArgFunctions.contains(name))
         {
             return BAD_PARAMS;
         }
@@ -296,51 +332,57 @@ inline symbolCreationError getOperationFromArgs(std::string &sig, const std::str
 
     std::string name = sig.substr(0,sig.find('('));
 
-    lessetB::Operation op{def,precedence,attribs,argNames};
-    if(instance.customSymbols.m_variables.find(name)!=instance.customSymbols.m_variables.end()) return DOUBLED_CUSTOM_NAME;
-    if(instance.customSymbols.m_operations.find(name)!=instance.customSymbols.m_operations.end()) instance.customSymbols.m_operations.erase(name);
+    lessetB::Operation op{.m_def=def,.m_precedence=precedence,.m_info=attribs,.m_argNames=argNames};
+    if(instance.customSymbols.m_variables.contains(name)) return DOUBLED_CUSTOM_NAME;
+    if(instance.customSymbols.m_lists.contains(name)) return DOUBLED_CUSTOM_NAME;
+    if(instance.customSymbols.m_operations.contains(name)) instance.customSymbols.m_operations.erase(name);
 
-    if(lessetB::globals::symbols.find(name)!=lessetB::globals::symbols.end())
+    if(lessetB::globals::symbols.contains(name))
         return BAD_NAME;
 
     instance.customSymbols.m_operations.emplace(name,op);
     return OKAY;
 }
 
-inline bool addVariable(const std::pair<std::string,std::string> &newVariable, Instance &instance)
+symbolCreationError addVariable(const std::pair<std::string,std::string> &newVariable, Instance &instance)
 {
     auto &variableContainer = instance.customSymbols.m_variables;
     using namespace lessetB;
-    globals::options= Options{false,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    false,
-                                    0,
-                                    "",
-                                    0,
-                                    ""};
+    globals::options= Options{.graph=false,
+                                    .xMin=0,
+                                    .xMax=0,
+                                    .xStep=0,
+                                    .aroundTruthinessLeniency=0,
+                                    .interpolateDiscontinuities=false,
+                                    .prioritizeImplicitMultiplication=false,
+                                    .definesFunction="",
+                                    .prettyPrinting=false,
+                                    .ans=""};
     std::string name=newVariable.first;
-    if(name.size()>0 && std::isdigit(name.at(0))) return true;
-    if(!lessetB::isValidName(name)) return true;
+    if(name.size()>0 && std::isdigit(name.at(0))) return symbolCreationError::BAD_NAME;
+    if(!lessetB::isValidName(name)) return symbolCreationError::BAD_NAME;
     globals::oss.precision(maxPrecision);
     globals::oss.str("");
-    if(globals::symbols.contains(name)) return true;
+    if(globals::symbols.contains(name)) return symbolCreationError::BAD_NAME;
 
-    cpp_complex<maxPrecision> value=calculation<cpp_complex<maxPrecision>>(getTokens(newVariable.second,false,true),NAN);
-    if(isEmptyEquation(newVariable.second)) value=cpp_complex<maxPrecision>(0,0);
+    auto res=calculation<cpp_complex<maxPrecision>>(getTokens(newVariable.second,false,true),NAN);
+    if(isEmptyEquation(newVariable.second)) res=cpp_complex<maxPrecision>(0,0);
 
-    globals::oss<<value;
-    if(!globals::oss.str().contains('('))
+    if(std::holds_alternative<cpp_complex<maxPrecision>>(res))
     {
-        globals::oss.str("("+globals::oss.str()+",0)");
+        globals::oss<<std::get<cpp_complex<maxPrecision>>(res);
+        if(!globals::oss.str().contains('('))
+        {
+            globals::oss.str("("+globals::oss.str()+",0)");
+        }
+        if(instance.customSymbols.m_operations.contains(newVariable.first)) return symbolCreationError::DOUBLED_CUSTOM_NAME;
+        if(instance.customSymbols.m_lists.contains(newVariable.first)) return symbolCreationError::DOUBLED_CUSTOM_NAME;
+        if(variableContainer.contains(name)) variableContainer.find(name)->second=globals::oss.str();
+        else variableContainer.emplace(name, globals::oss.str());
+        globals::tokenMemory.clear();
+        return symbolCreationError::OKAY;
     }
-    if(instance.customSymbols.m_operations.contains(newVariable.first)) return true;
-    if(variableContainer.contains(name)) variableContainer.find(name)->second=globals::oss.str();
-    else variableContainer.emplace(name, globals::oss.str());
-    globals::tokenMemory.clear();
-    return false;
+    return symbolCreationError::BAD_RESULT_TYPE;
 }
 
 struct GraphEquation
@@ -350,6 +392,7 @@ struct GraphEquation
     ImVec4 col=ImVec4((rand()/static_cast<float>(RAND_MAX))+.3,(rand()/static_cast<float>(RAND_MAX))+.3,(rand()/static_cast<float>(RAND_MAX))+.3,204/255.f);
     std::chrono::nanoseconds timePerPoint;
     bool disabled{};
+    bool useYZ{};
 
     void setTimePerPoint(const Instance &instance)
     {
@@ -391,23 +434,20 @@ constexpr size_t MAX_CHANGE_FACTOR_SECOND = 3;
 
 
 
-void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst);
+void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst, float dt);
 
 bool isNoisy(const std::vector<double> &pointsX, const std::vector<double> &pointsY, size_t i, int maxIndividualGraphPointsMultiplier);
-bool addVariable(Instance &data,const std::pair<std::string,std::string> &newVariable);
 int addClosingParentheses(std::string &equation);
-void addSeparatorsAfterFunctions(std::string &input, const Instance &instance, std::string separator);
+void addSeparatorsAfterFunctions(std::string &input, const lessetB::CustomSymbols &customSymbols, std::string separator);
 void cleanWhitespace(std::string &input);
 bool isPreviousPlotHidden();
 bool isCurrentPlotHidden();
-void displayLimitsUI(const ImPlotRect& limits, lessetB::Options &options);
-void displayAxisUI();
-void displayGridUI(const ImPlotRect &limits);
 void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &options, std::vector<Instance> &instances, bool &recalculateGraphs,
                   size_t &currInst, const std::string &filePath, bool restricted=false, bool writeOutput=true);
-void writeSave(lessetB::Options &options);
+void writeSave(lessetB::Options &options, const formatterFlags flags);
 void writeGraphsScript(const std::string &path,const std::vector<GraphEquation> &graphEquations, const std::string &filename);
-void readSave(lessetB::Options &options);
+void writeInstanceDataScript(const std::string &path, const Instance &inst, const std::map<std::string, std::string> &resultHistory, const exportDataFlags flags);
+void readSave(lessetB::Options &options, formatterFlags &flags);
 bool ImVec4Equal(const ImVec4 &a, const ImVec4 &b, bool cmpAlpha=true);
 void replaceWithUnicode(std::string &input,
                         const std::unordered_map<std::string, lessetB::tokenType> &symbols,
@@ -425,27 +465,30 @@ void displayNumberTheoryHelpMenu(std::string &equation);
 void displayStatisticsHelpMenu(std::string &equation);
 void displayComplexHelpMenu(std::string &equation);
 void displayMiscellaneousHelpMenu(std::string &equation);
+void displayListHelpMenu(std::string &equation);
 void displayLogicHelpMenu(std::string &equation);
-void displayCustomFunctionsHelpMenu(std::string &equation, std::vector<Instance> &instances, size_t &currInst);
-void displayOperatorsHelpMenu(std::string &equation, std::unordered_map<std::string, lessetB::Operation> &operationContainer);
-void displayHistory(std::string &resultHistory, lessetB::Options &options);
+void displayCustomFunctionsHelpMenu(std::string &equation, std::vector<Instance> &instances, size_t &currInst, const formatterFlags flags);
+void displayOperatorsHelpMenu(std::string &equation,const std::unordered_map<std::string, lessetB::Operation> &operationContainer);
+void displayHistory(std::map<std::string, std::string> &resultHistory, lessetB::Options &options);
 void displayScriptingHelpMenu();
 void displayTechincalHelpMenu();
 
 void toCopyButtonEachLine(std::string &str);
 void toCopyButtonEachLine(std::string &str, size_t width);
+void toCopyButtonEachLine(std::map<std::string, std::string> &resultHistory, size_t width);
 [[nodiscard]] size_t calcMaxLineButtonWidth(const std::string &str);
+[[nodiscard]] size_t calcMaxLineButtonWidth(const std::map<std::string,std::string> &map);
 std::string getPriorityName(const lessetB::pass priority);
-void resetGraphingData(std::vector<GraphEquation> &graphEquations, std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints);
+void resetGraphingData(std::vector<GraphEquation> &graphEquations, std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints);
 [[nodiscard]] std::string formatCoords(const GraphEquation &graphEquation, double x, double y, const lessetB::Options &options, bool withEquation=false);
-void addEquation(std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex, std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>> &graphsPoints);
+void addEquation(std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex, std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints);
 void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool &gayMode, bool &showGayMode, float &gayModeSpeed, float &hueModifier, float &saturationModifier);
 
 void graphsMenuTopBarUI(bool &showGraphingMenuHint, std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex,
-               std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints, lessetB::Options &options,
+               std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, lessetB::Options &options,
                std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst);
 #ifdef LESSET_INCLUDE_DEBUG
-void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance> &instances, size_t &currInst, const std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>> &graphsPoints, size_t activeEquationsSize);
+void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance> &instances, size_t &currInst, const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, size_t activeEquationsSize);
 #endif
 std::string colVecToHex(ImVec4 col);
 bool isPartOfHexValue(const std::string &str);
@@ -460,13 +503,15 @@ requires std::is_arithmetic_v<T>
 template <typename T>
 requires std::is_arithmetic_v<T>
 [[nodiscard]] ImVec4 ImVec4ScalarAdd(ImVec4 vec, const T &scalar);
-bool hasNAN(const std::pair<std::vector<std::vector<double>>, const std::vector<std::vector<double>>> &graphsPoints, const size_t j, const size_t increment, const size_t i);
+bool hasNAN(const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, const size_t j, const size_t increment, const size_t i);
 ImPlotPoint markPoints(const std::vector<GraphEquation> &graphEquations, const size_t timeStationary,
-               const std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints, const lessetB::Options &options,
+               const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, const lessetB::Options &options,
                const ImPlotRect &limits, const size_t eqIndex, ImPlotSpec &pointsSpec, bool &hasShownMousePointText, SpecialPoint &closestSpecialPointToCursor);
-void setupPlot(const std::array<float, 2> &defaultBoundsX, const std::array<float, 2> &defaultBoundsY);
-int inputFormatter(GraphEquation &graphEquation, const Instance &instance);
-int inputFormatter(std::string &eq, const Instance &instance);
+
+// void setupPlot(const std::array<float, 2> &defaultBoundsX, const std::array<float, 2> &defaultBoundsY);
+int formatInput(GraphEquation &graphEquation, const Instance &instance, const formatterFlags flags);
+int formatInput(std::string &eq, const Instance &instance, const formatterFlags flags);
+std::string formatInput(const std::string &base,const formatterFlags flags, const lessetB::CustomSymbols &customSymbols);
 
 // -> Line 434
 
@@ -769,12 +814,290 @@ static void FramePresent(ImGui_ImplVulkanH_Window* wd)
 
 
 
-int g_maxIndividualGraphPointsMultiplier{2};
+int g_graphResolution{2};
 bool g_showAxes{true};
 bool g_showLimits{true};
+bool g_shade3D{};
+bool g_grid3D{};
 bool g_markSpecialPoints{true};
 bool g_formatInput{true};
+bool g_ranScriptThisFrame{};
+formatterFlags g_formatterFlags{ALL};
 
+
+
+struct GraphEquation;
+
+void setupPlot(const std::array<float, 2> &defaultBoundsX, const std::array<float, 2> &defaultBoundsY)
+{
+    ImPlotSpec specHidden;
+    specHidden.FillAlpha=0;
+    specHidden.LineColor=ImVec4(0,0,0,0);
+    specHidden.Flags=ImPlotColormapScaleFlags_NoLabel;
+    ImPlot::SetupAxes("", "",
+                      ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoSideSwitch | ImPlotAxisFlags_TickLabelsInside,
+                      ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoSideSwitch | ImPlotAxisFlags_TickLabelsInside);
+    ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_Horizontal);
+    ImPlot::PlotLine("", defaultBoundsX.data(), defaultBoundsY.data(), 2, specHidden);
+}
+
+void setupPlot3D(const std::array<float, 2> &defaultBoundsX, const std::array<float, 2> &defaultBoundsY, const std::array<float, 2> &defaultBoundsZ)
+{
+    ImPlot3D::PushStyleColor(ImPlot3DCol_FrameBg,{});
+    ImPlot3DSpec specHidden;
+    specHidden.FillAlpha=0;
+    specHidden.LineColor=ImVec4(0,0,0,0);
+    specHidden.Flags=ImPlotColormapScaleFlags_NoLabel;
+    ImPlot3D::SetupAxes("", "", "",
+                        ImPlot3DAxisFlags_NoGridLines,
+                        ImPlot3DAxisFlags_NoGridLines,
+                        ImPlot3DAxisFlags_NoGridLines);
+
+    // ImPlot3D::SetupBoxScale(1.9888888888, 1, 1);
+    // ImPlot3D::SetupBoxInitialRotation(0, 15*boost::math::constants::pi<double>()/180);
+    ImPlot3D::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_Horizontal);
+    ImPlot3D::PlotLine("##bounds default", &(*defaultBoundsX.cbegin()), &(*defaultBoundsY.cbegin()), &(*defaultBoundsZ.cbegin()), 2, specHidden);
+}
+
+void displayAxisUI()
+{
+    const float axisVals[]{0};
+    ImPlotSpec axisSpec{};
+    axisSpec.LineColor=ImVec4(1,1,1,.4);
+    axisSpec.Flags|=ImPlotItemFlags_NoLegend|ImPlotItemFlags_NoFit;
+
+    ImPlot::PlotInfLines("##1",axisVals,1,axisSpec);
+
+    axisSpec.Flags|=ImPlotInfLinesFlags_Horizontal;
+    ImPlot::PlotInfLines("##2",axisVals,1,axisSpec);
+}
+
+void displayGridUI(const ImPlotRect &limits)
+{
+    return;
+    // Wip
+    assert(false && "Don't call me!");
+    constexpr size_t targetLines=24;
+    double rangeX = (limits.X.Max-limits.X.Min);
+    double segmentWidthX=lessetB::round(rangeX/targetLines,static_cast<size_t>(rangeX/10));
+    double gridVals[targetLines]{};
+
+    double location{limits.X.Min};
+
+
+    for(size_t i{0};i<targetLines; i++)
+    {
+        gridVals[i]=location;
+        location+=segmentWidthX;
+    }
+    ImPlotSpec axisSpec{};
+    axisSpec.LineColor=ImVec4(1,1,1,.2);
+    axisSpec.LineWeight=.3;
+    axisSpec.Flags|=ImPlotItemFlags_NoLegend|ImPlotItemFlags_NoFit;
+
+    ImPlot::PlotInfLines("##1",gridVals,targetLines,axisSpec);
+
+    axisSpec.Flags|=ImPlotInfLinesFlags_Horizontal;
+
+    double rangeY = (limits.Y.Max-limits.Y.Min);
+    double segmentWidthY=lessetB::round(rangeY/targetLines/((limits.Y.Max-limits.Y.Min)/(limits.X.Max-limits.X.Min)),static_cast<size_t>(rangeY));
+
+    location=limits.Y.Min;
+
+
+    for(size_t i{0};i<targetLines; i++)
+    {
+        gridVals[i]=location;
+        location+=segmentWidthY;
+    }
+
+
+    ImPlot::PlotInfLines("##2",gridVals,targetLines,axisSpec);
+}
+
+void displayLimitsUI(const ImPlotRect& limits, lessetB::Options &options)
+{
+    ImPlotSpec textSpec{};
+    textSpec.Flags|=ImPlotItemFlags_NoFit;
+    std::string asStr;
+    // This is ass.
+
+    if(abs(limits.X.Max)<1e5)
+        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.X.Max), options,true,true);
+    else
+        asStr=lessetB::formatNumber(std::format("{: .5}",limits.X.Max), options,true,true);
+
+    ImPlot::PlotText(asStr.c_str(),limits.X.Max,limits.Y.Min+abs(limits.Y.Max-limits.Y.Min)/2,ImVec2((-ImGui::CalcTextSize(asStr.c_str()).x/2-5)*(-1+!(ImPlot::GetCurrentPlot()->Axes[0].Flags&ImPlotAxisFlags_Invert)*2),0),textSpec);
+
+    if(abs(limits.X.Min)<1e5)
+        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.X.Min), options,true,true);
+    else
+        asStr=lessetB::formatNumber(std::format("{: .5}",limits.X.Min), options,true,true);
+    ImPlot::PlotText(asStr.c_str(),limits.X.Min,limits.Y.Min+abs(limits.Y.Max-limits.Y.Min)/2,ImVec2((ImGui::CalcTextSize(asStr.c_str()).x/2+5)*(-1+!(ImPlot::GetCurrentPlot()->Axes[0].Flags&ImPlotAxisFlags_Invert)*2),0),textSpec);
+
+    if(abs(limits.Y.Min)<1e5)
+        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.Y.Min), options,true,true);
+    else
+        asStr=lessetB::formatNumber(std::format("{: .5}",limits.Y.Min), options,true,true);
+    ImPlot::PlotText(asStr.c_str(),limits.X.Min+abs(limits.X.Max-limits.X.Min)/2,limits.Y.Min,ImVec2(0,-15*(-1+!(ImPlot::GetCurrentPlot()->Axes[3].Flags&ImPlotAxisFlags_Invert)*2)),textSpec);
+
+    if(abs(limits.Y.Max)<1e5)
+        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.Y.Max), options,true,true);
+    else
+        asStr=lessetB::formatNumber(std::format("{: .5}",limits.Y.Max), options,true,true);
+    ImPlot::PlotText(asStr.c_str(),limits.X.Min+abs(limits.X.Max-limits.X.Min)/2,limits.Y.Max,ImVec2(0,15*(-1+!(ImPlot::GetCurrentPlot()->Axes[3].Flags&ImPlotAxisFlags_Invert)*2)),textSpec);
+}
+
+double distanceBetweenTwo(double x1, double y1, double x2, double y2)
+{
+    return sqrt((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1));
+}
+
+template<typename T>
+double distanceBetweenTwo(T beg, T end)
+{
+    return sqrt((end.x-beg.x)*(end.x-beg.x)+(end.y-beg.y)*(end.y-beg.y));
+}
+
+ImPlotPoint markPoints(const std::vector<GraphEquation> &graphEquations, const size_t timeStationary,
+               const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, const lessetB::Options &options,
+               const ImPlotRect &limits, const size_t eqIndex, ImPlotSpec &pointsSpec, bool &hasShownMousePointText, SpecialPoint &closestSpecialPointToCursor)
+{
+    ImPlotPoint mousePointTextLocation(NAN,NAN);
+    bool textAbove{};
+    bool hasShownPoint{false};
+    double xPreviousPointMarked{-INFINITY};
+    size_t increment = 4/(fmax(1,graphEquations[eqIndex].timePerPoint.count()/16000));
+    if(increment<1) increment=1;
+    pointsSpec.MarkerFillColor=graphEquations[eqIndex].col;
+    pointsSpec.MarkerLineColor=graphEquations[eqIndex].col;
+    ImVec4 col;
+    ImGui::ColorConvertRGBtoHSV(graphEquations[eqIndex].col.x,graphEquations[eqIndex].col.y,graphEquations[eqIndex].col.z, col.x, col.y, col.z);
+    if(col.y>.5) col.y-=.2;
+    else col.y+=.2;
+    col.z=1;
+    col.w=1;
+    ImGui::ColorConvertHSVtoRGB(col.x, col.y, col.z, col.x, col.y, col.z);
+    ImPlot::PushStyleColor(ImPlotCol_InlayText,col);
+    if(timeStationary >= HIGH_PRECISION_DRAW_DELAY) increment = 5;
+
+    for(size_t i{increment}; i < graphsPoints.first.at(eqIndex).size() - 20; i += increment)
+    {
+        // Mouse point
+        ImPlotPoint mousePos = ImPlot::GetPlotMousePos();
+        if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) <
+               abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i + increment)) &&
+           abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) <
+               abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i - increment)) &&
+           !hasShownPoint)
+        {
+            hasShownPoint = true;
+            if(abs(mousePos.y - graphsPoints.second.first.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 5)
+            {
+
+                ImPlot::PlotScatter("##", &graphsPoints.second.first.at(eqIndex).at(i), 1, 0, graphsPoints.first.at(eqIndex).at(i), pointsSpec);
+                if(abs(mousePos.y - graphsPoints.second.first.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 20 &&
+                    !hasShownMousePointText)
+                {
+                    mousePointTextLocation=ImPlotPoint(graphsPoints.first.at(eqIndex).at(i),graphsPoints.second.first.at(eqIndex).at(i)-ImPlot::PixelsToPlot(ImVec2(0, 60)).y);
+                    hasShownMousePointText = true;
+                    std::string coordsFormatted = formatCoords(graphEquations[eqIndex], graphsPoints.first.at(eqIndex).at(i), graphsPoints.second.first.at(eqIndex).at(i), options);
+                    ImPlot::PlotText(coordsFormatted.c_str(), graphsPoints.first.at(eqIndex).at(i), graphsPoints.second.first.at(eqIndex).at(i), ImVec2(0, 30));
+                }
+            }
+        }
+
+        // Extremes and zeroes
+
+        if(( // (graphsPoints.first.at(j).at(i)<0 && graphsPoints.first.at(j).at(i+increment)>0) ||
+                (graphsPoints.second.first.at(eqIndex).at(i) < graphsPoints.second.first.at(eqIndex).at(i + increment) &&
+                graphsPoints.second.first.at(eqIndex).at(i) < graphsPoints.second.first.at(eqIndex).at(i - increment)) ||
+                (graphsPoints.second.first.at(eqIndex).at(i) > graphsPoints.second.first.at(eqIndex).at(i + increment) &&
+                graphsPoints.second.first.at(eqIndex).at(i) > graphsPoints.second.first.at(eqIndex).at(i - increment))) &&
+            (abs(graphsPoints.first.at(eqIndex).at(i) - xPreviousPointMarked) > abs(limits.X.Max - limits.X.Min) / 50))
+        {
+            if(!hasNAN(graphsPoints, eqIndex, increment, i))
+            {
+                xPreviousPointMarked = graphsPoints.first.at(eqIndex).at(i);
+                ImPlot::PlotScatter("##", &graphsPoints.second.first.at(eqIndex).at(i), 1, 0, graphsPoints.first.at(eqIndex).at(i),pointsSpec);
+
+                if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) < (limits.X.Max - limits.X.Min) / 10 &&
+                    abs(mousePos.y - graphsPoints.second.first.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 10)
+                {
+                    double distance = distanceBetweenTwo(ImPlotPoint(graphsPoints.first[eqIndex][i],graphsPoints.second.first[eqIndex][i]), mousePos);
+                    double oldDistance = distanceBetweenTwo(ImPlotPoint(closestSpecialPointToCursor.x,closestSpecialPointToCursor.y), mousePos);
+                    assert((oldDistance>=0 || oldDistance!=oldDistance) && distance>=0);
+                    if(oldDistance!=oldDistance || distance<oldDistance)
+                    {
+                        closestSpecialPointToCursor.eq=graphEquations[eqIndex].eq;
+                        closestSpecialPointToCursor.col=col;
+                        closestSpecialPointToCursor.x=graphsPoints.first[eqIndex][i];
+                        closestSpecialPointToCursor.y=graphsPoints.second.first[eqIndex][i];
+                    }
+
+                }
+            }
+        }
+        else if(((graphsPoints.second.first.at(eqIndex).at(i) > 0 && graphsPoints.second.first.at(eqIndex).at(i + increment) <= 0) ||
+                    (graphsPoints.second.first.at(eqIndex).at(i) < 0 && graphsPoints.second.first.at(eqIndex).at(i + increment) >= 0)) &&
+                (abs(graphsPoints.first.at(eqIndex).at(i) - xPreviousPointMarked) > abs(limits.X.Max - limits.X.Min) / 50))
+        {
+            if(!hasNAN(graphsPoints, eqIndex, increment, i))
+            {
+                xPreviousPointMarked = graphsPoints.first.at(eqIndex).at(i);
+                const float zero = 0;
+                ImPlot::PlotScatter("##", &zero, 1, 0, graphsPoints.first.at(eqIndex).at(i), pointsSpec);
+
+                if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) < (limits.X.Max - limits.X.Min) / 10 &&
+                    abs(mousePos.y - graphsPoints.second.first.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 10)
+                {
+                    double distance = distanceBetweenTwo(ImPlotPoint(graphsPoints.first[eqIndex][i],graphsPoints.second.first[eqIndex][i]), mousePos);
+                    double oldDistance = distanceBetweenTwo(ImPlotPoint(closestSpecialPointToCursor.x,closestSpecialPointToCursor.y), mousePos);
+                    assert((oldDistance>=0 || oldDistance!=oldDistance) && distance>=0);
+                    if(oldDistance!=oldDistance || distance<oldDistance)
+                    {
+                        closestSpecialPointToCursor.eq=graphEquations[eqIndex].eq;
+                        closestSpecialPointToCursor.col=col;
+                        closestSpecialPointToCursor.x=graphsPoints.first[eqIndex][i];
+                        closestSpecialPointToCursor.y=0;
+                    }
+                }
+            }
+        }
+    }
+    ImPlot::PushStyleColor(ImPlotCol_InlayText,ImVec4(1,1,1,1));
+    return mousePointTextLocation;
+}
+
+
+
+bool isCurrentPlotHidden()
+{
+    ImPlotContext &imPlotContext = *GImPlot;
+    if(imPlotContext.CurrentItem)
+    {
+        return !imPlotContext.CurrentItem->Show;
+    }
+    else return false;
+}
+
+bool isPreviousPlotHidden()
+{
+    ImPlotContext &imPlotContext = *GImPlot;
+    if(imPlotContext.PreviousItem)
+    {
+        return !imPlotContext.PreviousItem->Show;
+    }
+    else return false;
+}
+void plot3D(
+    std::map<std::string,std::string> &nothing, std::vector<GraphEquation> &graphEquations, std::string &graphEquation, size_t &timeStationary,
+    size_t &recalculateGraphIndex, int &maxIndividualGraphPoints,
+    std::pair<std::vector<std::vector<double>>, std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>>> &graphsPoints,
+    bool &interpolateDiscontinuities, boost::multiprecision::cpp_complex<lessetB::maxPrecision> &aroundTruthinessLeniencyNum, bool &drawMany_Graphs,
+    std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst, bool &prioritizeImplicitMultiplication, size_t &activeEquationsSize,
+    const ImVec2 &graphsPlotSize, lessetB::Options &options);
+#include "help_menus.hpp"
 
 // Main code
 int main(int argc, char **argv)
@@ -811,11 +1134,14 @@ int main(int argc, char **argv)
     ImGui_ImplVulkanH_Window* wd = &g_MainWindowData;
     SetupVulkanWindow(wd, surface, w, h);
 
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+
 
     // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImPlot::CreateContext();
+    ImPlot3D::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
@@ -882,11 +1208,13 @@ int main(int argc, char **argv)
     // Display some text upon viewing a table calculation for the first time to use the graph menu for graphing,
     // suspecting the user might've wanted to graph by typing into the regular calculation bar.
     bool showGraphingMenuHint{true};
-    bool showTrivia{};
+    bool secret_showTrivia{};
+    bool secret_vsync{};
 
 
     // Gets cleared every frame
-    std::string nothing;
+    std::map<std::string,std::string> nothing;
+    std::string nothingStr;
 
     bool resultWindow{true};
 
@@ -900,28 +1228,25 @@ int main(int argc, char **argv)
     std::string editingGraphEquation;
     std::string result;
 
-    std::string resultHistory;
+    std::map<std::string,std::string> resultHistory;
 
     // Graphing
     size_t timeStationary{};
     size_t recalculateGraphIndex{static_cast<size_t>(-1)};
     int maxIndividualGraphPoints {MAX_GRAPH_POINTS_BASE}; // Maximum number of points per graph calculated for one screen. (There may be more because of memoization when zooming out)
 
-    std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>> graphsPoints{}; // Big boy
+    std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> graphsPoints{}; // Big boy
 
     // Unsaved Settings / Runtime Settings
     lessetB::Options options{false,-5,5,boost::multiprecision::cpp_complex<lessetB::maxPrecision>(1,0),2,true,true,"",true,""};
     bool gayMode{};
-    bool showGayMode{};
+    bool secret_showGayMode{};
     float gayModeSpeed{1};
 
     bool logarithmicX{};
     bool logarithmicY{};
 
     bool interpolateDiscontinuities{};
-
-    std::string aroundTruthinessLeniency="0.01";
-    boost::multiprecision::cpp_complex<lessetB::maxPrecision> aroundTruthinessLeniencyNum{0.01};
 
     std::string xMin{"-5"};
     std::string xMax{'5'};
@@ -935,6 +1260,7 @@ int main(int argc, char **argv)
     std::vector<Instance> instances{{"main"}};
 
     bool recalculateGraphs{};
+    bool secret_useYZ{};
 
     // Scripting
     size_t currInst{};
@@ -964,8 +1290,11 @@ int main(int argc, char **argv)
         }
     }
 
-    readSave(options);
-    switch(g_maxIndividualGraphPointsMultiplier)
+    readSave(options,g_formatterFlags);
+    std::string aroundTruthinessLeniency=options.aroundTruthinessLeniency.str(lessetB::maxPrecision);
+    boost::multiprecision::cpp_complex<lessetB::maxPrecision> aroundTruthinessLeniencyNum{aroundTruthinessLeniency};
+    aroundTruthinessLeniency=lessetB::formatNumber(options.aroundTruthinessLeniency.str(lessetB::maxPrecision),options,false,false,lessetB::globals::decimalPrecision);
+    switch(g_graphResolution)
     {
         case 1: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE/2; break;}
         case 2: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE;  break;}
@@ -973,15 +1302,15 @@ int main(int argc, char **argv)
         case 4: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*4; break;}
         case 5: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE/3; break;}
 
-        default: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_maxIndividualGraphPointsMultiplier; break;}
+        default: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_graphResolution; break;}
     }
     bool prioritizeImplicitMultiplication{options.prioritizeImplicitMultiplication};
     bool prettyPrinting{options.prettyPrinting};
 
     bool firstFrame{true};
     bool debugMode{};
-    // -> Line 614
-
+    constexpr size_t targetFPS{60};
+    double lastTime = glfwGetTime();
     // Main loop
     while (!glfwWindowShouldClose(window))
     {
@@ -1017,6 +1346,7 @@ int main(int argc, char **argv)
             lessetB::globals::debugCoutUsed=false;
             #endif
             nothing.clear();
+            nothingStr.clear();
             recalculateGraphIndex=static_cast<size_t>(-1);
             const auto &io = ImGui::GetIO();
             ImGui::SetNextWindowSize(io.DisplaySize);
@@ -1055,6 +1385,7 @@ int main(int argc, char **argv)
 
                         if(ImGui::Button("Run"))
                         {
+                            g_ranScriptThisFrame=true;
                             runScript(graphEquations, options, instances, recalculateGraphs, currInst, filePath);
                             defaultFirstGraphColor=graphEquations.size()>0 && ImVec4Equal(graphEquations.at(0).col,style.Colors[ImGuiCol_Button],false);
                         }
@@ -1077,7 +1408,7 @@ int main(int argc, char **argv)
                         if(instances[currInst].hasRunScript)
                         {
                             ImGui::SameLine();
-                            if(ImGui::Button("Clear data"))
+                            if(ImGui::Button("Clear Instance Data"))
                             {
                                 instances[currInst]=Instance();
                             }
@@ -1178,7 +1509,6 @@ int main(int argc, char **argv)
 
                         ImGui::EndMenu();
                     }
-                    ImGui::SetItemTooltip("Encapsulate calculator data.");
                     // Variables Menu
                     if(ImGui::BeginMenu("Variables"))
                     {
@@ -1202,13 +1532,20 @@ int main(int argc, char **argv)
                             ImGui::SetNextItemWidth(fmax(fmin(fmax(ImGui::CalcTextSize(newVarName.c_str()).x + 20, 48), io.DisplaySize.x / 1.5),
                                                          fmin(fmax(ImGui::CalcTextSize(newVarValue.c_str()).x + 20, 48), io.DisplaySize.x / 1.5)));
                             ImGui::InputText("Value", &newVarValue);
-                            if(g_formatInput) inputFormatter(newVarValue,instances[currInst]);
-                            if(ImGui::Button("Assign"))
+                            if(g_formatInput) formatInput(newVarValue,instances[currInst],g_formatterFlags);
+                            if(ImGui::Button("Add Variable"))
                             {
-
-                                if(addVariable(std::pair<std::string,std::string>(newVarName,newVarValue),instances[currInst]))
-                                    report="Cannot use this name.";
-
+                                symbolCreationError err = addVariable(std::pair<std::string,std::string>(newVarName,newVarValue),instances[currInst]);
+                                if(std::to_underlying(err))
+                                {
+                                    switch(err)
+                                    {
+                                        case symbolCreationError::BAD_NAME: report="Cannot use this name."; break;
+                                        case symbolCreationError::BAD_RESULT_TYPE: report="Result is not a number type."; break;
+                                        case symbolCreationError::DOUBLED_CUSTOM_NAME: report="This name is already used."; break;
+                                        default: report="What?"; break;
+                                    }
+                                }
                                 else
                                 {
                                     recalculateGraphs=true;
@@ -1232,7 +1569,7 @@ int main(int argc, char **argv)
                             }
                             std::string formatted;
                             size_t i{};
-                            for(auto var : instances[currInst].customSymbols.m_variables)
+                            for(const auto& var : instances[currInst].customSymbols.m_variables)
                             {
                                 instances[currInst].sliders.emplace(
                                     std::pair<std::string,
@@ -1259,8 +1596,9 @@ int main(int argc, char **argv)
                                 ImGui::SetNextItemWidth(110);
                                 if(ImGui::Button(formatted.c_str()))
                                 {
-                                    instances[currInst].customSymbols.m_variables.erase(var.first);
                                     instances[currInst].sliders.erase(var.first);
+                                    instances[currInst].customSymbols.m_variables.erase(var.first);
+
                                     recalculateGraphs=true;
                                     break;
                                 }
@@ -1269,12 +1607,12 @@ int main(int argc, char **argv)
                                 if(ImGui::BeginMenu(std::string("Settings##"+std::to_string(i)).c_str()))
                                 {
                                     if(instances[currInst].sliders.at(var.first).nums[3]==0) instances[currInst].sliders.at(var.first).nums[3]=1;
-                                    ImGui::Checkbox("Animate", &instances[currInst].sliders.at(var.first).animate);
+                                    if(ImGui::RadioButton("Animate", instances[currInst].sliders.at(var.first).animate)) instances[currInst].sliders.at(var.first).animate=!instances[currInst].sliders.at(var.first).animate;
                                     ImGui::SetItemTooltip("This will cause all graphs to be recalculated every frame. Don't fry your computer lol");
                                     ImGui::SameLine();
                                     static size_t prevI{};
                                     static std::string btnLabel=" ← → ";
-                                    if(ImGui::Button(btnLabel.c_str()))
+                                    if(ImGui::Button(btnLabel.c_str(),ImVec2(50,ROW_HEIGHT)))
                                     {
                                         using enum sliderAnimMode;
                                         if(instances[currInst].sliders.at(var.first).animMode==TO_FRO)
@@ -1309,9 +1647,9 @@ int main(int argc, char **argv)
                                             btnLabel=" ←s→ ";
                                         }
                                     }
-                                    ImGui::SetNextItemWidth(200);
+                                    ImGui::SetNextItemWidth(141);
                                     ImGui::SliderFloat("##sl", instances[currInst].sliders.at(var.first).nums.data() + 3, 0.001, 10,
-                                                       "Animation speed: %.3f", ImGuiSliderFlags_Logarithmic);
+                                                       "Speed: %.3f", ImGuiSliderFlags_Logarithmic);
                                     if(instances[currInst].sliders.at(var.first).nums[3]<FLT_MIN) instances[currInst].sliders.at(var.first).nums[3]=FLT_MIN;
                                     else if(instances[currInst].sliders.at(var.first).nums[3]>1000) instances[currInst].sliders.at(var.first).nums[3]=1000;
                                     ImGui::EndMenu();
@@ -1350,17 +1688,17 @@ int main(int argc, char **argv)
                         ImGui::EndMenu();
                     }
                     else tooltipRnd2=0;
+                    listMenu(instances[currInst].customSymbols, options);
                     if(ImGui::BeginMenu("Operators"))
                     {
                         if(ImGui::BeginMenu("Set"))
                         {
-                            static std::string newIdentifierNameOperator="name(param1,param2)";
+                            static std::string newIdentifierNameOperator="name(arg1, arg2)";
                             static std::string newIdentifierValueOperator;
+                            addClosingParentheses(newIdentifierNameOperator);
                             if(g_formatInput)
                             {
-
-                                addClosingParentheses(newIdentifierNameOperator);
-                                if(g_formatInput) inputFormatter(newIdentifierValueOperator,instances[currInst]);
+                                formatInput(newIdentifierValueOperator,instances[currInst],static_cast<formatterFlags>(g_formatterFlags&(g_formatterFlags^formatterFlags::SPACES_FUNCTIONS)));
                             }
                             static std::string assignOperatorReport;
 
@@ -1387,12 +1725,13 @@ int main(int argc, char **argv)
                             if(static_cast<lessetB::pass>(priority)!=lessetB::MULTIPLICATION_IMPLICIT) ImGui::SetItemTooltip("The precedence of your operator.");
                             else ImGui::SetItemTooltip("This pass is still active when Prioritize Implicit Multiplication is unchecked.");
                             ImGui::SameLine();
-                            if(ImGui::Button("Assign"))
+                            if(ImGui::Button("Add"))
                             {
                                 if(!newIdentifierNameOperator.empty() && !newIdentifierValueOperator.empty())
                                 {
                                     recalculateGraphs=true;
-                                    symbolCreationError error = getOperationFromArgs(newIdentifierNameOperator,newIdentifierValueOperator,static_cast<lessetB::pass>(priority),lessetB::operatorAttributes(1<<(3+rightAssociative)|1<<(1+postfix)),instances[currInst]);
+                                    std::string tmp = lessetB::cleanInput(lessetB::replaceUnicode(newIdentifierValueOperator));
+                                    symbolCreationError error = getOperationFromArgs(newIdentifierNameOperator,tmp,static_cast<lessetB::pass>(priority),lessetB::operatorAttributes(1<<(3+rightAssociative)|1<<(1+postfix)),instances[currInst]);
                                     if(std::to_underlying(error))
                                     {
                                         using enum symbolCreationError;
@@ -1401,7 +1740,7 @@ int main(int argc, char **argv)
                                             case BAD_NAME: assignOperatorReport="Bad operator name."; break;
                                             case BAD_PARAMS: assignOperatorReport="Bad parameter name(s)."; break;
                                             case BAD_DEFINITION: assignOperatorReport="Bad definition."; break;
-                                            case DOUBLED_CUSTOM_NAME: assignOperatorReport="Cannot reuse variable name."; break;
+                                            case DOUBLED_CUSTOM_NAME: assignOperatorReport="This name is already used."; break;
                                             case BAD_SIGNATURE: assignOperatorReport="Bad signature."; break;
                                             default: assignOperatorReport="what"; break;
                                         }
@@ -1436,7 +1775,7 @@ int main(int argc, char **argv)
                         auto &ops = instances[currInst].customSymbols.m_operations;
                         if(ops.size()>0 && ImGui::BeginMenu("Erase"))
                         {
-                            for(auto op : ops)
+                            for(const auto& op : ops)
                             {
                                 if(ImGui::MenuItem(op.first.c_str()))
                                 {
@@ -1447,6 +1786,67 @@ int main(int argc, char **argv)
                             }
                             ImGui::EndMenu();
                         }
+                        ImGui::EndMenu();
+                    }
+                    if(ImGui::BeginMenu("Export"))
+                    {
+                        using enum exportDataFlags;
+                        static exportDataFlags flags{ALL};
+                        bool nothingToExport{true};
+                        std::array<bool,8> bits;
+                        for(size_t i{}; i<8; i++)
+                        {
+                            bits[i]=std::to_underlying(flags)&(1<<i);
+                            if(bits[i])
+                            {
+                                switch(i)
+                                {
+                                    case 0: if(!instances[currInst].customSymbols.m_variables.empty()) nothingToExport=false; break;
+                                    case 1: if(!instances[currInst].customSymbols.m_lists.empty()) nothingToExport=false; break;
+                                    case 2: if(!instances[currInst].customSymbols.m_operations.empty()) nothingToExport=false; break;
+                                    case 3: if(!instances[currInst].customSymbols.m_functions.empty()) nothingToExport=false; break;
+                                    case 4: if(!resultHistory.empty()) nothingToExport=false; break;
+                                    default: break;
+                                }
+                            }
+                        }
+                        ImGui::Checkbox("Variables", &bits[0]);
+                        ImGui::SameLine(120);
+                        ImGui::Checkbox("Lists", &bits[1]);
+                        ImGui::Checkbox("Operators", &bits[2]);
+                        ImGui::SameLine(120);
+                        ImGui::Checkbox("Functions", &bits[3]);
+                        ImGui::Checkbox("History", &bits[4]);
+                        ImGui::SameLine(120);
+                        flags=NONE;
+                        for(size_t i{}; i<8; i++)
+                        {
+                            flags=static_cast<exportDataFlags>(std::to_underlying(flags)|bits[i]<<i);
+                        }
+
+
+                        if(!nothingToExport)
+                        {
+                            if(ImGui::Button("Export Data") && std::to_underlying(flags))
+                            {
+                                nfdu8char_t *outPath{};
+                                const std::string defaultName = std::format("{}.ls",instances[currInst].name);
+                                nfdsavedialogu8args_t args = {.filterList=nullptr, .defaultName=defaultName.c_str()};
+                                nfdresult_t nfdResult = NFD_SaveDialogU8_With(&outPath, &args);
+                                if(nfdResult == NFD_OKAY)
+                                {
+                                    std::string filePath = outPath;
+                                    writeInstanceDataScript(filePath,instances[currInst], resultHistory, flags);
+                                    NFD_FreePathU8(outPath);
+                                }
+                            }
+                            ImGui::SetItemTooltip("Export %s's data to a script.",instances[currInst].name.c_str());
+                        }
+                        else
+                        {
+                            ImGui::Text("Nothing to export.");
+                        }
+
                         ImGui::EndMenu();
                     }
                     ImGui::EndMenu();
@@ -1493,7 +1893,8 @@ int main(int argc, char **argv)
                             {
                                 std::swap(graphEquations.at(i),graphEquations.at(i-1));
                                 std::swap(graphsPoints.first.at(i),graphsPoints.first.at(i-1));
-                                std::swap(graphsPoints.second.at(i),graphsPoints.second.at(i-1));
+                                std::swap(graphsPoints.second.first.at(i),graphsPoints.second.first.at(i-1));
+                                std::swap(graphsPoints.second.second.at(i),graphsPoints.second.second.at(i-1));
                                 defaultFirstGraphColor=graphEquations.size()>0 && ImVec4Equal(graphEquations.at(0).col,style.Colors[ImGuiCol_Button],false);
                             }
                             ImGui::SetItemTooltip("Move this item up.");
@@ -1505,7 +1906,8 @@ int main(int argc, char **argv)
                             {
                                 std::swap(graphEquations.at(i+1),graphEquations.at(i));
                                 std::swap(graphsPoints.first.at(i),graphsPoints.first.at(i+1));
-                                std::swap(graphsPoints.second.at(i),graphsPoints.second.at(i+1));
+                                std::swap(graphsPoints.second.first.at(i),graphsPoints.second.first.at(i+1));
+                                std::swap(graphsPoints.second.second.at(i),graphsPoints.second.second.at(i+1));
                                 defaultFirstGraphColor=graphEquations.size()>0 && ImVec4Equal(graphEquations.at(0).col,style.Colors[ImGuiCol_Button],false);
                             }
                             ImGui::SetItemTooltip("Move this item down.");
@@ -1520,7 +1922,8 @@ int main(int argc, char **argv)
                                 {
                                     std::swap(graphEquations.at(i),graphEquations.at(0));
                                     std::swap(graphsPoints.first.at(i),graphsPoints.first.at(0));
-                                    std::swap(graphsPoints.second.at(i),graphsPoints.second.at(0));
+                                    std::swap(graphsPoints.second.first.at(i),graphsPoints.second.first.at(0));
+                                    std::swap(graphsPoints.second.second.at(i),graphsPoints.second.second.at(0));
                                     defaultFirstGraphColor=graphEquations.size()>0 && ImVec4Equal(graphEquations.at(0).col,style.Colors[ImGuiCol_Button],false);
                                 }
                                 ImGui::SetItemTooltip("Swap this item with the top.");
@@ -1533,7 +1936,8 @@ int main(int argc, char **argv)
                                 {
                                     std::swap(graphEquations.at(i),graphEquations.at(graphEquations.size()-1));
                                     std::swap(graphsPoints.first.at(i),graphsPoints.first.at(graphsPoints.first.size()-1));
-                                    std::swap(graphsPoints.second.at(i),graphsPoints.second.at(graphsPoints.second.size()-1));
+                                    std::swap(graphsPoints.second.first.at(i),graphsPoints.second.first.at(graphsPoints.second.first.size()-1));
+                                    std::swap(graphsPoints.second.second.at(i),graphsPoints.second.second.at(graphsPoints.second.second.size()-1));
                                     defaultFirstGraphColor=graphEquations.size()>0 && ImVec4Equal(graphEquations.at(0).col,style.Colors[ImGuiCol_Button],false);
                                 }
                                 ImGui::SetItemTooltip("Swap this item with the bottom.");
@@ -1550,12 +1954,13 @@ int main(int argc, char **argv)
                             {
                                 graphEquations.emplace_back();
                                 recalculateGraphIndex=graphEquations.size()-1;
-                                graphsPoints.first.emplace_back(std::vector<double>({NAN}));
-                                graphsPoints.second.emplace_back(std::vector<double>({NAN}));
+                                graphsPoints.first.emplace_back();
+                                graphsPoints.second.first.emplace_back();
+                                graphsPoints.second.second.emplace_back();
                             }
                             std::string editingGraphEquationFormatted=editingGraphEquation;
 
-                            if(g_formatInput) inputFormatter(editingGraphEquationFormatted,instances[currInst]);
+                            if(g_formatInput) formatInput(editingGraphEquationFormatted,instances[currInst],g_formatterFlags);
 
 
                             if(!(graphEquations.at(i).eq==editingGraphEquationFormatted || editingGraphEquationFormatted.length()>1000))
@@ -1567,22 +1972,19 @@ int main(int argc, char **argv)
                                 }
                                 if(fnName!="")
                                 {
-                                    if(lessetB::globals::multiArgFunctions.find(fnName)==lessetB::globals::multiArgFunctions.end() &&
-                                    (lessetB::globals::symbols.find(fnName)==lessetB::globals::symbols.end() || lessetB::globals::symbols.find(fnName)->second!=lessetB::tokenType::FUNCTION) )
+                                    if(!lessetB::globals::multiArgFunctions.contains(fnName) &&
+                                    (!lessetB::globals::symbols.contains(fnName) || lessetB::globals::symbols.at(fnName)!=lessetB::tokenType::FUNCTION) )
                                     {
 
-                                        if(instances[currInst].customSymbols.m_functions.find(fnName)!=instances[currInst].customSymbols.m_functions.end())
+                                        if(instances[currInst].customSymbols.m_functions.contains(fnName))
                                         {
-                                            if(instances[currInst].customSymbols.m_functions.find(fnName)->second.definition!=editingGraphEquation)
-                                            {
-                                                instances[currInst].customSymbols.m_functions.at(fnName).definition=editingGraphEquation;
-                                            }
+                                            instances[currInst].customSymbols.m_functions.at(fnName).definition=lessetB::cleanInput(lessetB::replaceUnicode(editingGraphEquation));
                                         }
                                         else
                                         {
-                                            instances[currInst].customSymbols.m_functions.emplace(fnName,editingGraphEquation);
+                                            instances[currInst].customSymbols.m_functions.emplace(fnName,lessetB::cleanInput(lessetB::replaceUnicode(editingGraphEquation)));
                                         }
-                                        graphEquations.at(i).fn=std::pair<std::string,lessetB::Function>(fnName,getFnFromArgs(graphEquations.at(i).eq,fnSig,instances[currInst]));
+                                        graphEquations.at(i).fn={fnName,getFnFromArgs(lessetB::cleanInput(lessetB::replaceUnicode(graphEquations[i].eq)),fnSig,instances[currInst])};
                                     }
                                     recalculateGraphs=true;
                                 }
@@ -1597,19 +1999,19 @@ int main(int argc, char **argv)
                         ImGui::SetNextItemWidth(80);
                         if(ImGui::InputText(std::string("##fn" + std::to_string(i)).c_str(), &fnSig))
                         {
-                            if(fnSig.find(')')==std::string::npos) fnSig.push_back(')');
+                            if(!fnSig.contains(')')) fnSig.push_back(')');
                             std::string fnName;
-                            if(fnSig.find('(')!=std::string::npos)
+                            if(fnSig.contains('('))
                             {
                                 fnName=fnSig.substr(0,fnSig.find('('));
                             }
                             lessetB::isValidName(fnName, true);
                             // std::cout<<fnName<<'\n';
-                            if(fnName!="" && fnName.find('x')==std::string::npos)
+                            if(!fnName.empty() && !fnName.contains('x'))
                             {
                                 if(instances[currInst].protectedFunctionDefinitions.find(fnName)==instances[currInst].protectedFunctionDefinitions.end() &&
-                                lessetB::globals::multiArgFunctions.find(fnName)==lessetB::globals::multiArgFunctions.end() &&
-                                (lessetB::globals::symbols.find(fnName)==lessetB::globals::symbols.end() || lessetB::globals::symbols.find(fnName)->second!=lessetB::tokenType::FUNCTION) )
+                                !lessetB::globals::multiArgFunctions.contains(fnName) &&
+                                (!lessetB::globals::symbols.contains(fnName) || lessetB::globals::symbols.find(fnName)->second!=lessetB::tokenType::FUNCTION) )
                                 {
                                     graphEquations.at(i).fn=std::pair<std::string,lessetB::Function>(fnName,getFnFromArgs(graphEquations.at(i).eq,fnSig,instances[currInst]));
                                     if(instances[currInst].customSymbols.m_functions.find(fnName)!=instances[currInst].customSymbols.m_functions.end())
@@ -1626,10 +2028,15 @@ int main(int argc, char **argv)
 
                             }
                         }
+                        if(secret_useYZ)
+                        {
+                            ImGui::SameLine();
+                            ImGui::Checkbox(std::string("##funnymode"+std::to_string(i)).c_str(),&graphEquations[i].useYZ);
+                        }
                         ImGui::SameLine();
                         if(ImGui::Button(std::string("×##" + std::to_string(i)).c_str(),ImVec2(ROW_HEIGHT,ROW_HEIGHT)))
                         {
-                            if(instances[currInst].customSymbols.m_functions.find(graphEquations.at(i).fn.first)!=instances[currInst].customSymbols.m_functions.end())
+                            if(instances[currInst].customSymbols.m_functions.contains(graphEquations.at(i).fn.first))
                             {
                                 instances[currInst].customSymbols.m_functions.erase(graphEquations.at(i).fn.first);
                                 lessetB::globals::tokenMemory.clear();
@@ -1640,9 +2047,11 @@ int main(int argc, char **argv)
                             if(graphsPoints.first.size()!=0)
                             {
                                 graphsPoints.first.erase(graphsPoints.first.begin()+i);
-                                graphsPoints.second.erase(graphsPoints.second.begin()+i);
+                                graphsPoints.second.first.erase(graphsPoints.second.first.begin()+i);
+                                graphsPoints.second.second.erase(graphsPoints.second.second.begin()+i);
                                 graphsPoints.first.shrink_to_fit();
-                                graphsPoints.second.shrink_to_fit();
+                                graphsPoints.second.first.shrink_to_fit();
+                                graphsPoints.second.second.shrink_to_fit();
                                 recalculateGraphs=true;
                             }
                             if(graphEquations.size()==0) // Prevent one frame from looking funny
@@ -1693,23 +2102,21 @@ int main(int argc, char **argv)
                             ImGui::SetNextItemWidth(width);
                             if(ImGui::InputText("Min", &xMin,ImGuiInputTextFlags_CharsScientific))
                             {
-                                lessetB::Options evalOptions{false,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                false,
-                                                                0,
-                                                                "",
-                                                                0,
-                                                                ""};
+                                lessetB::Options evalOptions{.graph=false,
+                                                            .xMin=0,
+                                                            .xMax=0,
+                                                            .xStep=0,
+                                                            .aroundTruthinessLeniency=0,
+                                                            .interpolateDiscontinuities=false,
+                                                            .prioritizeImplicitMultiplication=false,
+                                                            .definesFunction="",
+                                                            .prettyPrinting=false,
+                                                            .ans=""};
                                 std::string tmp=xMin;
-                                if(g_formatInput) inputFormatter(xMin,instances[currInst]);
+                                if(g_formatInput) formatInput(xMin,instances[currInst],g_formatterFlags);
                                 width=ImGui::CalcTextSize(xMin.c_str()).x+40;
                                 lessetB::evaluateEquation(evalOptions, true, false, tmp, nothing, xMin,
-                                                          instances[currInst].customSymbols.m_variables,
-                                                          instances[currInst].customSymbols.m_functions,
-                                                          instances[currInst].customSymbols.m_operations);
+                                                          instances[currInst].customSymbols);
                             }
                             else width=ImGui::CalcTextSize(xMin.c_str()).x+40;
                         }
@@ -1733,23 +2140,21 @@ int main(int argc, char **argv)
                             ImGui::SetNextItemWidth(width);
                             if(ImGui::InputText("Max", &xMax,ImGuiInputTextFlags_CharsScientific))
                             {
-                                lessetB::Options evalOptions{false,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                false,
-                                                                0,
-                                                                "",
-                                                                0,
-                                                                ""};
+                                lessetB::Options evalOptions{.graph=false,
+                                                            .xMin=0,
+                                                            .xMax=0,
+                                                            .xStep=0,
+                                                            .aroundTruthinessLeniency=0,
+                                                            .interpolateDiscontinuities=false,
+                                                            .prioritizeImplicitMultiplication=false,
+                                                            .definesFunction="",
+                                                            .prettyPrinting=false,
+                                                            .ans=""};
                                 std::string tmp=xMax;
-                                if(g_formatInput) inputFormatter(xMax,instances[currInst]);
+                                if(g_formatInput) formatInput(xMax,instances[currInst],g_formatterFlags);
                                 width=ImGui::CalcTextSize(xMax.c_str()).x+40;
                                 lessetB::evaluateEquation(evalOptions, true, false, tmp, nothing, xMax,
-                                                          instances[currInst].customSymbols.m_variables,
-                                                          instances[currInst].customSymbols.m_functions,
-                                                          instances[currInst].customSymbols.m_operations);
+                                                          instances[currInst].customSymbols);
                             }
                             else width=ImGui::CalcTextSize(xMax.c_str()).x+40;
                         }
@@ -1775,23 +2180,21 @@ int main(int argc, char **argv)
                             if(ImGui::InputText("Step", &xStep,ImGuiInputTextFlags_CharsScientific))
                             {
                                 std::string tmp=xStep;
-                                lessetB::Options evalOptions{false,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                false,
-                                                                0,
-                                                                "",
-                                                                0,
-                                                                ""};
-                                if(g_formatInput) inputFormatter(xStep,instances[currInst]);
+                                lessetB::Options evalOptions{.graph=false,
+                                                            .xMin=0,
+                                                            .xMax=0,
+                                                            .xStep=0,
+                                                            .aroundTruthinessLeniency=0,
+                                                            .interpolateDiscontinuities=false,
+                                                            .prioritizeImplicitMultiplication=false,
+                                                            .definesFunction="",
+                                                            .prettyPrinting=false,
+                                                            .ans=""};
+                                if(g_formatInput) formatInput(xStep,instances[currInst],g_formatterFlags);
                                 width=ImGui::CalcTextSize(xStep.c_str()).x+40;
 
                                 lessetB::evaluateEquation(evalOptions, true, false, tmp, nothing, xStep,
-                                                          instances[currInst].customSymbols.m_variables,
-                                                          instances[currInst].customSymbols.m_functions,
-                                                          instances[currInst].customSymbols.m_operations);
+                                                          instances[currInst].customSymbols);
                             }
                             else width=ImGui::CalcTextSize(xStep.c_str()).x+40;
                         }
@@ -1802,8 +2205,8 @@ int main(int argc, char **argv)
                             options.xStep=static_cast<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(xStep);
                         }
                         else xStep=lastXStep;
-                        if(static_cast<double>(abs(options.xMax-options.xMin)/abs(options.xStep))+1>100000) ImGui::Text("Maximum points for calculation is 100,000"); // It's 100,001 but who cares
-                        else if(static_cast<double>(abs(options.xMax-options.xMin)/abs(options.xStep))+1>1000) ImGui::SetItemTooltip("You'll calculate over 1,000 points.");
+                        if(static_cast<double>(abs(options.xMax-options.xMin)/abs(options.xStep))+1>100000) ImGui::Text("Limit for table calculation is 100'000 Points"); // It's 100'001 but who cares
+                        else if(static_cast<double>(abs(options.xMax-options.xMin)/abs(options.xStep))+1>1000) ImGui::SetItemTooltip("You'll calculate over 1'000 points.");
 
                         ImGui::EndMenu();
                     }
@@ -1813,12 +2216,12 @@ int main(int argc, char **argv)
                     {
                         if(!debugMode)
                         {
-                            if(g_maxIndividualGraphPointsMultiplier>5) g_maxIndividualGraphPointsMultiplier=5;
-                            if(g_maxIndividualGraphPointsMultiplier<1) g_maxIndividualGraphPointsMultiplier=1;
+                            if(g_graphResolution>5) g_graphResolution=5;
+                            if(g_graphResolution<1) g_graphResolution=1;
                         }
                         std::string shownResolution="Medium";
 
-                        switch(g_maxIndividualGraphPointsMultiplier)
+                        switch(g_graphResolution)
                         {
                             case 1: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE/2; shownResolution="Low"; break;}
                             case 2: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE; shownResolution="Medium"; break;}
@@ -1826,24 +2229,33 @@ int main(int argc, char **argv)
                             case 4: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*4; shownResolution="Overkill"; break;}
                             case 5: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE/3; shownResolution="Too Low"; break;}
 
-                            default: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_maxIndividualGraphPointsMultiplier; shownResolution="What"; break;}
+                            default: {maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_graphResolution; shownResolution="What"; break;}
                         }
-                        ImGui::SetNextItemWidth(149.f);
-                        if(ImGui::SliderInt("##",&g_maxIndividualGraphPointsMultiplier,1,5,std::string("Detail: "+shownResolution).c_str(),ImGuiSliderFlags_NoInput))
+                        ImGui::SetNextItemWidth(205+options.graph3D*30);
+                        if(ImGui::SliderInt("##",&g_graphResolution,1,5,std::string("Detail: "+shownResolution).c_str(),ImGuiSliderFlags_NoInput))
                         {
-                            writeSave(options);
+                            writeSave(options,g_formatterFlags);
                             recalculateGraphs=true;
                         }
-                        ImGui::SetItemTooltip(
-                            "Changes how precisely graphs are calculated, how many points per graph.\nOverkill might be useful for detailed "
-                            "graphs.\nOnly use Too Low if you have many graphs, are creating insane functions or your computer sux.");
-
+                        ImGui::SetItemTooltip("Changes how many points are calculated per graph.");
                         ImGui::SameLine();
-                        if(ImGui::Checkbox("Axes", &g_showAxes)) writeSave(options);
-                        ImGui::SameLine();
-                        if(ImGui::Checkbox("Limits", &g_showLimits)) writeSave(options);
+                        if(ImGui::Checkbox("Axes", &g_showAxes)) writeSave(options,g_formatterFlags);
+                        // if(!options.graph3D)
+                        {
+                            ImGui::SameLine();
+                            if(ImGui::Checkbox("Limits", &g_showLimits)) writeSave(options,g_formatterFlags);
+                        }
                         ImGui::Separator();
-
+                        if(ImGui::RadioButton("3D",options.graph3D))
+                        {
+                            options.graph3D=!options.graph3D;
+                            recalculateGraphs=true;
+                            for(auto &eq : graphEquations)
+                            {
+                                eq.disabled=false;
+                            }
+                        }
+                        ImGui::SameLine();
                         if(ImGui::Checkbox("Connect Discontinuities",&interpolateDiscontinuities))
                         {
                             recalculateGraphs=true;
@@ -1852,8 +2264,21 @@ int main(int argc, char **argv)
                             "This calculator is stupid and doesn't actually know where exactly a discontinuity in a function like 1/x is.\nThus, it "
                             "tries to approximate it, but sometimes ends up creating visual artifacts in continuous functions.");
                         ImGui::SameLine();
-                        if(ImGui::Checkbox("Mark Points",&g_markSpecialPoints)) writeSave(options);
-                        ImGui::SetItemTooltip("Mark points where a function crosses 0, the point closest to the cursor, extremes.");
+                        if(options.graph3D)
+                        {
+                            if(ImGui::Checkbox("Shade", &g_shade3D)) writeSave(options,g_formatterFlags);
+                            ImGui::SetItemTooltip("Shade graphs, improving depth perception. Can impact performance.");
+
+                            ImGui::SameLine();
+                            if(ImGui::Checkbox("Grid", &g_grid3D)) writeSave(options,g_formatterFlags);
+                            ImGui::SetItemTooltip("Shows a 3D Grid.");
+                        }
+                        if(!options.graph3D)
+                        {
+                            ImGui::Checkbox("Mark Points",&g_markSpecialPoints);
+                            //  writeSave(options,g_formatterFlags);
+                            ImGui::SetItemTooltip("Mark points where a function crosses 0, the point closest to the cursor, extremes.");
+                        }
 
                         if(interpolateDiscontinuities) options.interpolateDiscontinuities=true;
 
@@ -1871,75 +2296,29 @@ int main(int argc, char **argv)
 
                     if(ImGui::BeginMenu("Misc."))
                     {
-
-
-
-                        if(aroundTruthinessLeniencyNum.real()<0)
-                        {
-                            aroundTruthinessLeniencyNum=0;
-                            aroundTruthinessLeniency="0";
-                        }
-                        if(aroundTruthinessLeniencyNum.real()>1)
-                        {
-                            aroundTruthinessLeniencyNum=1;
-                            aroundTruthinessLeniency="1";
-                        }
-                        options.aroundTruthinessLeniency=aroundTruthinessLeniencyNum;
-                        if(ImGui::Checkbox("Prioritize Implicit Multiplication",&prioritizeImplicitMultiplication))
-                        {
-                            options.prioritizeImplicitMultiplication=prioritizeImplicitMultiplication;
-                            writeSave(options);
-                        }
-                        ImGui::SetItemTooltip("Disambiguate something like 8÷2(2+2) as 8÷(2(2+2))=1 instead of (8÷2)(2+2)=16.");
+                        ImGui::Checkbox("Format Input",&g_formatInput);
+                        // ImGui::SetItemTooltip("Toggles the Input Formatter.");
                         ImGui::SameLine();
-                        if(ImGui::Checkbox("Pretty Output",&prettyPrinting))
+                        if(ImGui::Checkbox("Format Output",&prettyPrinting))
                         {
                             options.prettyPrinting=prettyPrinting;
-                            writeSave(options);
+                            // writeSave(options,g_formatterFlags);
                         }
-                        ImGui::SetItemTooltip("Show some results as fractions or constants instead of decimal numbers and separate digits into groups of three.");
-
-
-                        ImGui::SetNextItemWidth(149.f);
-                        // ImGui::SliderFloat("Max error for ≈",&aroundTruthinessLeniencyFloat,0,1);
-
-                        if(ImGui::InputText("≈ Tolerance", &aroundTruthinessLeniency,ImGuiInputTextFlags_CharsScientific))
-                        {
-                            if(g_formatInput) inputFormatter(aroundTruthinessLeniency,instances[currInst]);
-                            lessetB::Options evalOptions{false,
-                                                            0,
-                                                            0,
-                                                            0,
-                                                            0,
-                                                            false,
-                                                            0,
-                                                            "",
-                                                            0,
-                                                            ""};
-                            std::string tmp=aroundTruthinessLeniency;
-                            lessetB::evaluateEquation(evalOptions,true,false,tmp,nothing,aroundTruthinessLeniency,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                            if(lessetB::isRealNumber(aroundTruthinessLeniency) && aroundTruthinessLeniency!="" && !lessetB::globals::error)
-                            {
-                                aroundTruthinessLeniencyNum=static_cast<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(aroundTruthinessLeniency);
-                            }
-                        }
-                        ImGui::SetItemTooltip("When 2 values are close to equal, what is the maximum difference for which ≈ returns true?");
                         ImGui::SameLine();
-                        if(ImGui::Checkbox("Pretty Input",&g_formatInput)) writeSave(options);
-                        ImGui::SetItemTooltip("Format your input (i.e. pi -> π)");
-
-                        ImGui::SetNextItemWidth(315);
+                        ImGui::Checkbox("Fractions", &options.fractions);
+                        ImGui::SetItemTooltip("Display some results as fractions.");
+                        ImGui::SetNextItemWidth(173);
                         if(lessetB::globals::decimalPrecision!=lessetB::maxPrecision)
-                            ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places in Output: %d",ImGuiSliderFlags_AlwaysClamp);
+                            ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places: %d",ImGuiSliderFlags_AlwaysClamp);
                         else
                         {
                             std::uniform_int_distribution<> intDist(0,1000);
                             if(decimalPlacesTextRnd==0) decimalPlacesTextRnd=intDist(lessetB::globals::randomMt);
-                            if(decimalPlacesTextRnd!=1000) ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places in Output: Max",ImGuiSliderFlags_AlwaysClamp);
+                            if(decimalPlacesTextRnd!=1000) ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places: Max",ImGuiSliderFlags_AlwaysClamp);
                             else
                             {
                                 decimalPlacesTextRnd=0;
-                                ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places in Output: All of 'em",ImGuiSliderFlags_AlwaysClamp);
+                                ImGui::DragInt("##", &lessetB::globals::decimalPrecision,0.2,0,lessetB::maxPrecision,"Decimal Places: All of 'em",ImGuiSliderFlags_AlwaysClamp);
                             }
                         }
                         ImGui::SetItemTooltip("Changes amount of decimal places shown in output.");
@@ -1956,20 +2335,117 @@ int main(int argc, char **argv)
                             }
                             else if(lessetB::globals::separator.at(0)=='.' || lessetB::globals::separator.at(0)==',') lessetB::globals::separator.at(0)='\'';
                             else lessetB::globals::separator='\'';
-                            writeSave(options);
+                            // writeSave(options,g_formatterFlags);
                         }
                         ImGui::SetItemTooltip("Separator character between digit groups.");
                         if(lessetB::globals::separator=="' '") lessetB::globals::separator=" ";
-
+                        ImGui::SameLine();
+                        if(g_formatInput && ImGui::BeginMenu("Formatter Options"))
+                        {
+                            static std::string test = "sin5    + root(3,2)*(1+pi";
+                            auto oldFlags = g_formatterFlags;
+                            std::array<bool,8> bits;
+                            for(size_t i{}; i<8; i++)
+                            {
+                                bits[i]=g_formatterFlags&(1<<i);
+                            }
+                            ImGui::Checkbox("Spaces after Functions",&bits[0]);
+                            ImGui::SetItemTooltip("sin5 -> sin 5");
+                            ImGui::Checkbox("Spaces inside Parentheses",&bits[1]);
+                            ImGui::SetItemTooltip("3(5+5) -> 3( 5+5 )");
+                            ImGui::Checkbox("Spaces outside Parentheses",&bits[2]);
+                            ImGui::SetItemTooltip("3(5+5) -> 3 (5+5)");
+                            ImGui::Checkbox("Spaces after Argument Separators",&bits[3]);
+                            ImGui::SetItemTooltip("mean(3,5,7) -> mean(3, 5, 7)");
+                            ImGui::Checkbox("Unicode Substitution", &bits[4]);
+                            ImGui::SetItemTooltip("pi -> π");
+                            ImGui::Checkbox("Add closing Parentheses",&bits[5]);
+                            ImGui::SetItemTooltip("3(5 -> 3(5)");
+                            // ImGui::Checkbox("Clean Whitespace",&bits[6]);
+                            // ImGui::SetItemTooltip("3     + 5 -> 3 + 5");
+                            uint8_t flags{};
+                            for(size_t i{}; i<8; i++)
+                            {
+                                flags|=bits[i]<<i;
+                            }
+                            g_formatterFlags=static_cast<formatterFlags>(flags);
+                            // if(oldFlags!=g_formatterFlags) writeSave(options,g_formatterFlags);
+                            ImGui::SetNextItemWidth(170);
+                            ImGui::InputText("Sample",&test);
+                            ImGui::Text(" %s", formatInput(test, g_formatterFlags, instances[currInst].customSymbols).c_str());
+                            if(!test.length())  test = "sin5    + root(3,2)*(1+pi";
+                            ImGui::EndMenu();
+                        }
 
 
                         ImGui::EndMenu();
                     }
                     else decimalPlacesTextRnd=0;
+                    if(ImGui::BeginMenu("Calc."))
+                    {
+                        if(aroundTruthinessLeniencyNum.real()<0)
+                        {
+                            aroundTruthinessLeniencyNum=0;
+                            aroundTruthinessLeniency="0";
+                        }
+                        if(aroundTruthinessLeniencyNum.real()>1)
+                        {
+                            aroundTruthinessLeniencyNum=1;
+                            aroundTruthinessLeniency="1";
+                        }
+                        options.aroundTruthinessLeniency=aroundTruthinessLeniencyNum;
+                        if(ImGui::Checkbox("Prioritize Implicit Multiplication",&prioritizeImplicitMultiplication))
+                        {
+                            options.prioritizeImplicitMultiplication=prioritizeImplicitMultiplication;
+                            // writeSave(options,g_formatterFlags);
+                        }
+                        ImGui::SetItemTooltip("Disambiguate something like 8÷2(2+2) as 8÷(2(2+2))=1 instead of (8÷2)(2+2)=16.");
+                        ImGui::SetItemTooltip("Show some results as constants instead of decimal numbers and separate digits into groups of three.");
+
+
+                        // static float aroundTruthinessLeniencyFloat{};
+                        // ImGui::SetNextItemWidth(50.f);
+                        // if(ImGui::DragFloat("##≈",&aroundTruthinessLeniencyFloat,0.1,0,1, "0 ≈ %f")) options.aroundTruthinessLeniency=aroundTruthinessLeniencyFloat;
+                        // ImGui::SetCursorPosY(ImGui::GetCursorPosY()+3);
+                        // ImGui::Text("0 ≈");
+                        // ImGui::SameLine();
+                        // ImGui::SetCursorPosY(ImGui::GetCursorPosY()-3);
+                        ImGui::SetNextItemWidth(120.f);
+                        if(ImGui::InputText("≈ 0", &aroundTruthinessLeniency,ImGuiInputTextFlags_CharsScientific))
+                        {
+                            if(g_formatInput) formatInput(aroundTruthinessLeniency,instances[currInst],g_formatterFlags);
+                            lessetB::Options evalOptions{.graph=false,
+                                                            .xMin=0,
+                                                            .xMax=0,
+                                                            .xStep=0,
+                                                            .aroundTruthinessLeniency=0,
+                                                            .interpolateDiscontinuities=false,
+                                                            .prioritizeImplicitMultiplication=0,
+                                                            .definesFunction="",
+                                                            .prettyPrinting=false,
+                                                            .ans=""};
+                            std::string tmp=lessetB::cleanInput(lessetB::replaceUnicode(aroundTruthinessLeniency));
+                            lessetB::evaluateEquation(evalOptions,true,false,tmp,nothing,aroundTruthinessLeniency,instances[currInst].customSymbols);
+                            if(lessetB::isRealNumber(aroundTruthinessLeniency) && aroundTruthinessLeniency!="" && !lessetB::globals::error)
+                            {
+                                aroundTruthinessLeniencyNum=static_cast<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(aroundTruthinessLeniency);
+                            }
+                            aroundTruthinessLeniency=lessetB::formatNumber(aroundTruthinessLeniency,options,false,false,lessetB::maxPrecision);
+                        }
+                        ImGui::SetItemTooltip("When 2 values are close to equal, what is the maximum difference for which ≈ returns true?");
+                        ImGui::SameLine();
+                        // ImGui::SetCursorPosY(ImGui::GetCursorPosY()-3);
+                        ImGui::Checkbox("1-Index", &lessetB::globals::oneIndexing);
+                        // ImGui::Text("Index start: ");
+                        // ImGui::SameLine();
+                        // if(ImGui::Button(std::format("[{}]",static_cast<size_t>(lessetB::globals::oneIndexing)).c_str())) lessetB::globals::oneIndexing=!lessetB::globals::oneIndexing;
+                        ImGui::SetItemTooltip("When indexing into a list, the first element is [%d]",lessetB::globals::oneIndexing);
+                        ImGui::EndMenu();
+                    }
 
                     ImGui::Separator();
 
-                    if(ImGui::BeginMenu("Style")) displayStyleMenu(style, options, gayMode, showGayMode, gayModeSpeed, hueModifier, saturationModifier);
+                    if(ImGui::BeginMenu("Style")) displayStyleMenu(style, options, gayMode, secret_showGayMode, gayModeSpeed, hueModifier, saturationModifier);
 
                     ImGui::EndMenu();
                 }
@@ -2003,7 +2479,9 @@ int main(int argc, char **argv)
 
                         if(ImGui::BeginMenu("Misc.")) displayMiscellaneousHelpMenu(equation);
 
-                        if(ImGui::BeginMenu("Custom")) displayCustomFunctionsHelpMenu(equation, instances, currInst);
+                        if(ImGui::BeginMenu("List")) displayListHelpMenu(equation);
+
+                        if(ImGui::BeginMenu("Custom")) displayCustomFunctionsHelpMenu(equation, instances, currInst, g_formatterFlags);
 
                         ImGui::EndMenu();
                     }
@@ -2016,21 +2494,29 @@ int main(int argc, char **argv)
                     if(ImGui::BeginMenu("Credits"))
                     {
                         ImGui::Text(
-                            "Glued together by Dummigame.\nAlso responsible for the evaluator behind this n stuff.\nI am not that good at math btw. "
+                            "Glued together by Dummigame.\nAlso responsible for the evaluator behind this n stuff.\nI am not that good at math. "
                             "If this thing tells you 2+2=5, call me.\nVery professional testing: Nyx.\n\nLibraries used in this project:\nImGui, "
-                            "ImPlot, ImStyle, Boost lib, Native File Dialog Extended \n(MIT License, https://github.com/ocornut/imgui,\nMIT License, "
+                            "ImPlot3D, ImStyle, Boost, Native File Dialog Extended \n(MIT License, https://github.com/ocornut/imgui,\nMIT License, "
                             "https://github.com/epezent/implot,\nBSD 3-Clause License, https://github.com/csprite/ImStyle,\nBoost Software License, "
                             "https://www.boost.org/LICENSE_1_0.txt\nzlib License, https://github.com/btzy/nativefiledialog-extended)");
                         ImGui::EndMenu();
                     }
-                    if(showTrivia)
+                    if(secret_showTrivia)
                     {
                         if(ImGui::BeginMenu("Trivia"))
                         {
                             ImGui::Text("Technically, all predefined mutli argument functions are variadic, meaning you can supply an arbitrary "
                                         "number of arguments.\nWhether all of them are considered depends on the function.\n\nThis is my first "
                                         "decently large programming project, and, in fact, was never even meant to be that.\nThe original "
-                                        "scope?\nCLI Tool with support for +-*/ and parentheses.");
+                                        "scope?\nCLI Tool with support for +-*/ and parentheses."
+                                        "\n\nThis calculator has a lot of secrets."
+                                        "\nYou access them through the equation bar, and they're partly features that I felt are too cool to remove,\nbut are too buggy to be standard. Sliders were one of these!"
+                                        "\nHere's a few:\n\tgraphInYZOption\n\tshowStyleEditor\n\tfps and fpsavg"
+                                        #ifdef LESSET_INCLUDE_DEBUG
+                                        "\n\tenableDebug"
+                                        #endif
+                                        "\n\nThese should largely be self-explanatory."
+                                    );
                             ImGui::EndMenu();
                         }
                     }
@@ -2051,7 +2537,7 @@ int main(int argc, char **argv)
                 {
                     for(size_t i{}; i<graphEquations.size(); i++)
                     {
-                        if(g_formatInput) inputFormatter(graphEquations[i], instances[currInst]);
+                        if(g_formatInput) formatInput(graphEquations[i], instances[currInst],g_formatterFlags);
                     }
                 }
                 previousActiveEquationsSize=activeEquationsSize;
@@ -2090,7 +2576,7 @@ int main(int argc, char **argv)
                         std::string filePath(argv[1]);
                         runScript(graphEquations, options, instances, recalculateGraphs, currInst, filePath);
                         instances[currInst].hasRunScript=false;
-                        std::cout<<instances[currInst].lastScriptOutput<<std::endl;
+                        std::cout<<instances[currInst].lastScriptOutput<<'\n';
                         done=true;
                     }
                     #endif
@@ -2101,16 +2587,19 @@ int main(int argc, char **argv)
                 {
                     if(ImGui::BeginMenu("Debug"))
                     {
+                        auto old = g_graphResolution;
                         debugMenu(graphEquations, instances, currInst,graphsPoints, activeEquationsSize);
-                        maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_maxIndividualGraphPointsMultiplier;
+                        if(old!=g_graphResolution) maxIndividualGraphPoints=MAX_GRAPH_POINTS_BASE*g_graphResolution;
                     }
                 }
                 #endif
                 ImGui::EndMenuBar();
             }
-            updateSliders(timeStationary, instances, recalculateGraphs, currInst);
+            updateSliders(timeStationary, instances, recalculateGraphs, currInst, io.DeltaTime);
 
-
+            #ifdef LESSET_INCLUDE_DEBUG
+            static bool secret_showStyleEditor{};
+            #endif
             style.FontScaleDpi = main_scale*2;
             ImGui::PushFont(io.FontDefault, 42.0f/2);
             ImGui::SetNextItemWidth(io.DisplaySize.x/3);
@@ -2119,7 +2608,7 @@ int main(int argc, char **argv)
             style.FontScaleDpi = main_scale;
 
             int unclosedParentheses{};
-            if(g_formatInput) unclosedParentheses = inputFormatter(equation,instances[currInst]);
+            if(g_formatInput) unclosedParentheses = formatInput(equation,instances[currInst],g_formatterFlags);
             else
             {
                 std::string tmp=equation;
@@ -2134,7 +2623,6 @@ int main(int argc, char **argv)
             static boost::multiprecision::cpp_complex<lessetB::maxPrecision> resultNum{};
             if(result.find('\n')==std::string::npos) resultPlusEquals="  =  " + result;
             else resultPlusEquals="  =  ";
-            static bool showStyleEditor{};
             #ifdef LESSET_INCLUDE_DEBUG
             if(equation=="fps")
             {
@@ -2154,20 +2642,32 @@ int main(int argc, char **argv)
 
             else if(equation=="trivia")
             {
-                showTrivia=true;
+                secret_showTrivia=true;
                 resultPlusEquals = "  =  Read my ramblings! (help menu)";
+            }
+
+            else if(equation=="vSync")
+            {
+                secret_vsync=true;
+                resultPlusEquals = "  =  Raised framerate cap to monitor refresh rate";
+            }
+
+            else if(equation=="novSync")
+            {
+                secret_vsync=false;
+                resultPlusEquals = "  =  Framerate capped to 60";
             }
 
             else if(equation=="gayMode")
             {
                 resultPlusEquals = "  =  check style options";
-                showGayMode=true;
+                secret_showGayMode=true;
             }
 
             else if(equation.find("fishthumbs")!=std::string::npos)
             {
                 resultPlusEquals = "  =  tacky could never";
-                showGayMode=true;
+                secret_showGayMode=true;
             }
 
             else if(equation=="nine plus ten")
@@ -2175,10 +2675,16 @@ int main(int argc, char **argv)
                 resultPlusEquals = "  =  twenty one";
             }
             #ifdef LESSET_INCLUDE_DEBUG
+
             else if(equation=="showStyleEditor")
             {
-                showStyleEditor=true;
+                secret_showStyleEditor=true;
                 resultPlusEquals = "  =  ask and you shall receive";
+            }
+
+            else if(equation=="graphInYZOption")
+            {
+                secret_useYZ=true;
             }
 
             else if(equation=="enableDebug" || equation=="enαbleDebug")
@@ -2205,8 +2711,17 @@ int main(int argc, char **argv)
                 result.clear();
                 if(equation!="")
                 {
-                    errLabel=lessetB::evaluateEquation(options,false,false,nonEmptyEquation,resultHistory,result,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                    if(!containsX(equation, instances[currInst]))resultNum=lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(equation))),NAN);
+                    errLabel=lessetB::evaluateEquation(options,false,false,nonEmptyEquation,resultHistory,result,instances[currInst].customSymbols);
+                    if(!containsX(equation, instances[currInst]))
+                    {
+                        lessetB::setupContext(options, instances[currInst].customSymbols, true);
+                        auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(equation))),NAN);
+                        if(std::holds_alternative<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res))
+                        {
+                            resultNum=std::get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res);
+                        }
+                        else resultNum=NAN;
+                    }
                 }
             }
 
@@ -2259,7 +2774,7 @@ int main(int argc, char **argv)
                     std::string binaryRepresentation=stream.str();
                     while(binaryRepresentation.length() && binaryRepresentation[0]=='0') binaryRepresentation.erase(0,1);
                     tooltip+=binaryRepresentation;
-                    if(binaryRepresentation.empty()) tooltip+="0";
+                    if(binaryRepresentation.empty()) tooltip+='0';
                     ImGui::SetItemTooltip("%s", tooltip.c_str());
                 }
             }
@@ -2270,21 +2785,6 @@ int main(int argc, char **argv)
 
 
             const ImVec2 graphsPlotSize{io.DisplaySize.x+2,io.DisplaySize.y-85};
-            if(!showStyleEditor)
-            {
-                ImPlotStyle* plotStyle = &ImPlot::GetStyle();
-                plotStyle->MajorGridSize=ImVec2(0.01,0.01);
-                // style->Colors[ImPlotCol_AxisGrid]=ImVec4(.2,.2,.2,1);
-                plotStyle->PlotPadding=ImVec2(0,0);
-            }
-
-            if(showStyleEditor)
-            {
-                ImGui::Begin("Plot Style",&showStyleEditor, ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoDocking);
-                ImPlot::ShowStyleEditor(&ImPlot::GetStyle());
-                ImGui::End();
-            }
-            if(!showStyleEditor && equation=="showStyleEditor") equation.clear();
 
 
 /*
@@ -2295,307 +2795,274 @@ int main(int argc, char **argv)
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 */
             ImGui::SetCursorPosX(-1);
-            if(ImPlot::BeginPlot("Graphs",graphsPlotSize, ImPlotFlags_Equal|ImPlotFlags_NoTitle))
+            if(options.graph3D)
+                plot3D(nothing, graphEquations, graphEquation, timeStationary, recalculateGraphIndex, maxIndividualGraphPoints, graphsPoints,
+                        interpolateDiscontinuities, aroundTruthinessLeniencyNum, drawMany_Graphs, instances, recalculateGraphs, currInst,
+                        prioritizeImplicitMultiplication, activeEquationsSize, graphsPlotSize,options);
+            else
             {
-                bool checkDiscontinuities{};
-                setupPlot(defaultBoundsX, defaultBoundsY);
-                static ImPlotRect limits{};
-                ImPlotRect prevLimits {limits.X.Min, limits.X.Max, limits.Y.Min, limits.Y.Max};
-                limits = ImPlot::GetPlotLimits();
-
-                if(graphEquations.size()!=0)
+                if(!secret_showStyleEditor)
                 {
-                    if(graphEquations.size()!=graphsPoints.first.size() || graphEquations.size()!=graphsPoints.second.size())
-                    {
-                        graphsPoints.first.resize(graphEquations.size());
-                        graphsPoints.second.resize(graphEquations.size());
-                    }
+                    ImPlotStyle* plotStyle = &ImPlot::GetStyle();
+                    plotStyle->MajorGridSize=ImVec2(0.01,0.01);
+                    // style->Colors[ImPlotCol_AxisGrid]=ImVec4(.2,.2,.2,1);
+                    plotStyle->PlotPadding=ImVec2(0,0);
+                }
 
+                if(secret_showStyleEditor)
+                {
+                    ImGui::Begin("Plot Style",&secret_showStyleEditor, ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoDocking);
+                    ImPlot::ShowStyleEditor(&ImPlot::GetStyle());
+                    ImGui::End();
+                }
+                if(!secret_showStyleEditor && equation=="showStyleEditor") equation.clear();
+                if(ImPlot::BeginPlot("Graphs",graphsPlotSize, ImPlotFlags_Equal|ImPlotFlags_NoTitle))
+                {
+                    bool checkDiscontinuities{};
+                    setupPlot(defaultBoundsX, defaultBoundsY);
+                    static ImPlotRect limits{};
+                    ImPlotRect prevLimits {limits.X.Min, limits.X.Max, limits.Y.Min, limits.Y.Max};
+                    limits = ImPlot::GetPlotLimits();
 
-                    for(auto &eq : graphEquations)
+                    if(graphEquations.size()!=0)
                     {
-                        if(eq.timePerPoint==std::chrono::nanoseconds()) eq.setTimePerPoint(instances[currInst]);
-                    }
-
-                    if(!(prevLimits.X.Min == limits.X.Min && prevLimits.X.Max == limits.X.Max))
-                    {
-                        timeStationary=0;
-                    }
-                    else timeStationary++;
-
-                    const bool zoomedIn{abs(limits.X.Max-limits.X.Min)<abs(prevLimits.X.Max-prevLimits.X.Min)-0.000000001f};
-                    size_t downsizeGraphIndex{static_cast<size_t>(-1)};
-                    for(size_t j{}; j<graphsPoints.first.size(); j++)
-                    {
-                        auto &xCoordSet = graphsPoints.first[j];
-                        // if(xCoordSet.size() > 2) std::cout<<abs(xCoordSet[1]-xCoordSet[0])/40<<'>'<<abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints*10) * (fmin(graphEquations[j].timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION))<<std::endl;
-                        // std::cout<<std::endl<<"1:"<<12*abs(limits.X.Max-limits.X.Min)/(abs(limits.X.Max-limits.X.Min)/(maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)))
-                        //          <<"\n2:"<< xCoordSet.size();
-                        bool precisionTooHigh = xCoordSet.size() > 2 && (24*abs(limits.X.Max-limits.X.Min)/(abs(limits.X.Max-limits.X.Min)/(maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)))
-                                 < xCoordSet.size() || abs(xCoordSet[1]-xCoordSet[0])/30 > abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints*10) * (fmin(graphEquations[j].timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)));
-                        if(precisionTooHigh)
+                        if(graphEquations.size()!=graphsPoints.first.size() || graphEquations.size()!=graphsPoints.second.first.size()  || graphEquations.size()!=graphsPoints.second.second.size())
                         {
-                            downsizeGraphIndex=j;
-                            break;
+                            graphsPoints.first.resize(graphEquations.size());
+                            graphsPoints.second.first.resize(graphEquations.size());
+                            graphsPoints.second.second.resize(graphEquations.size());
                         }
-                    }
 
-                    double minimumPrecision{(activeEquationsSize/2.f+1)};
-                    // #warning The conditionals for triggering recalculation might be messed up
-                    // Recalculate a graph when too many points have been saved for it... or recalculate the graph of recalculateGraphIndex. Only one graph per frame being recalculated is intentional.
-                    if(
-                        (
-                            downsizeGraphIndex!=static_cast<size_t>(-1) &&
-                            graphEquations.size()>downsizeGraphIndex &&
-                            downsizeGraphIndex<graphsPoints.first.size() &&
-                            graphsPoints.first.size()<MANY_GRAPHS &&
-                            timeStationary<HIGH_PRECISION_DRAW_DELAY
-                        ) || recalculateGraphIndex!=static_cast<size_t>(-1)
-                    )
-                    {
-                        if(recalculateGraphIndex!=static_cast<size_t>(-1)) downsizeGraphIndex=recalculateGraphIndex;
+
+                        for(auto &eq : graphEquations)
                         {
-                            if(graphEquations.at(downsizeGraphIndex).fn.first.empty() && !recalculateGraphs && !graphEquations.at(downsizeGraphIndex).disabled && !graphEquations.at(downsizeGraphIndex).eq.empty())
+                            if(eq.timePerPoint==std::chrono::nanoseconds()) eq.setTimePerPoint(instances[currInst]);
+                        }
+
+                        if(!(prevLimits.X.Min == limits.X.Min && prevLimits.X.Max == limits.X.Max))
+                        {
+                            timeStationary=0;
+                        }
+                        else timeStationary++;
+
+                        const bool zoomedIn{abs(limits.X.Max-limits.X.Min)<abs(prevLimits.X.Max-prevLimits.X.Min)-0.000000001f};
+                        size_t downsizeGraphIndex{static_cast<size_t>(-1)};
+                        for(size_t j{}; j<graphsPoints.first.size(); j++)
+                        {
+                            auto &xCoordSet = graphsPoints.first[j];
+                            // if(xCoordSet.size() > 2) std::cout<<abs(xCoordSet[1]-xCoordSet[0])/40<<'>'<<abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints*10) * (fmin(graphEquations[j].timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION))<<std::endl;
+                            // std::cout<<std::endl<<"1:"<<12*abs(limits.X.Max-limits.X.Min)/(abs(limits.X.Max-limits.X.Min)/(maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)))
+                            //          <<"\n2:"<< xCoordSet.size();
+                            bool precisionTooHigh = xCoordSet.size() > 2 && (24*abs(limits.X.Max-limits.X.Min)/(abs(limits.X.Max-limits.X.Min)/(maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)))
+                                    < xCoordSet.size() || abs(xCoordSet[1]-xCoordSet[0])/30 > abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints*10) * (fmin(graphEquations[j].timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)));
+                            if(precisionTooHigh)
                             {
-                                #ifdef LESSET_INCLUDE_DEBUG
-                                if(lessetB::globals::debugCout)
-                                {
-                                    std::cout<<"Recalculate single graph "<< graphEquations.at(downsizeGraphIndex).eq << '\n';
-                                    lessetB::globals::debugCoutUsed=true;
-                                }
-                                #endif
-                                graphEquation=graphEquations.at(downsizeGraphIndex).eq;
-                                lessetB::Options graphOptions{true,
-                                                              limits.X.Min,
-                                                              limits.X.Max,
-                                                              abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints) *
-                                                                    (fmin(graphEquations.at(downsizeGraphIndex).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
-                                                              (aroundTruthinessLeniencyNum),
-                                                              interpolateDiscontinuities,
-                                                              prioritizeImplicitMultiplication,
-                                                              graphEquations.at(downsizeGraphIndex).fn.first};
-                                lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                                checkDiscontinuities=true;
-                                graphsPoints.first.at(downsizeGraphIndex)=lessetB::globals::points.first;
-                                graphsPoints.second.at(downsizeGraphIndex)=lessetB::globals::points.second;
-                            }
-                            else
-                            {
-                                graphsPoints.first.at(downsizeGraphIndex)=std::vector<double>();
-                                graphsPoints.second.at(downsizeGraphIndex)=std::vector<double>();
+                                downsizeGraphIndex=j;
+                                break;
                             }
                         }
-                    }
 
-                    // Quick, calculate the graph when the user re-enables it!
-                    for(size_t i{}; i<graphEquations.size(); i++)
-                    {
-                        auto &currEq=graphEquations.at(i);
-                        if(!currEq.disabled && graphsPoints.first.at(i).size()<=18 && !currEq.eq.empty())
+                        double minimumPrecision{(activeEquationsSize/2.f+1)};
+                        // #warning The conditionals for triggering recalculation might be messed up
+                        // Recalculate a graph when too many points have been saved for it... or recalculate the graph of recalculateGraphIndex. Only one graph per frame being recalculated is intentional.
+                        if(
+                            (
+                                downsizeGraphIndex!=static_cast<size_t>(-1) &&
+                                graphEquations.size()>downsizeGraphIndex &&
+                                downsizeGraphIndex<graphsPoints.first.size() &&
+                                graphsPoints.first.size()<MANY_GRAPHS &&
+                                timeStationary<HIGH_PRECISION_DRAW_DELAY
+                            ) || recalculateGraphIndex!=static_cast<size_t>(-1)
+                        )
                         {
+                            if(recalculateGraphIndex!=static_cast<size_t>(-1)) downsizeGraphIndex=recalculateGraphIndex;
                             {
-                                #ifdef LESSET_INCLUDE_DEBUG
-                                if(lessetB::globals::debugCout)
-                                {
-                                    std::cout<<"Reactivating graph "<< currEq.eq << '\n';
-                                    lessetB::globals::debugCoutUsed=true;
-                                }
-                                #endif
-                                graphEquation=currEq.eq;
-                                lessetB::Options graphOptions{true,
-                                                              limits.X.Min,
-                                                              limits.X.Max,
-                                                              abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) *
-                                                                  (fmin(currEq.timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
-                                                              (aroundTruthinessLeniencyNum),
-                                                              interpolateDiscontinuities,
-                                                              prioritizeImplicitMultiplication,
-                                                              currEq.fn.first};
-                                lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                                checkDiscontinuities=true;
-                                graphsPoints.first.at(i)=lessetB::globals::points.first;
-                                graphsPoints.second.at(i)=lessetB::globals::points.second;
-                            }
-                        }
-                    }
-
-
-                    // Prepend/Append to graph
-                    if(timeStationary==0 && graphsPoints.first.size()<MANY_GRAPHS && !zoomedIn && !recalculateGraphs)
-                    {
-                        const double dXMin{limits.X.Min-prevLimits.X.Min};
-                        const double dXMinScreenProportion{abs(dXMin)/(limits.X.Max-limits.X.Min)};
-
-                        const double dXMax{limits.X.Max-prevLimits.X.Max};
-                        const double dXMaxScreenProportion{abs(dXMax)/(limits.X.Max-limits.X.Min)};
-                        if(dXMin<0)
-                            for(size_t j{}; j<graphEquations.size(); j++)
-                            {
-                                if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
-                                {
-                                    if(graphsPoints.first.at(j).size()>0 && graphsPoints.first.at(j).at(0)>limits.X.Min)
-                                    {
-                                        #ifdef LESSET_INCLUDE_DEBUG
-                                        // if(lessetB::globals::debugCout)
-                                        // {
-                                        //     std::cout<<"Prepending to graph "<< graphEquations.at(j).eq << '\n';
-                                        //     lessetB::globals::debugCoutUsed=true;
-                                        // }
-                                        #endif
-                                        graphEquation=graphEquations.at(j).eq;
-
-                                        lessetB::Options graphOptions{true,
-                                                                    limits.X.Min,
-                                                                    prevLimits.X.Min,
-                                                                    abs(dXMin)/(maxIndividualGraphPoints*dXMinScreenProportion)*(fmin(graphEquations.at(j).timePerPoint.count()/TARGET_PER_POINT_TIME+0.5,MAX_POINT_REDUCTION)),
-                                                                    (aroundTruthinessLeniencyNum),
-                                                                    interpolateDiscontinuities,
-                                                                    prioritizeImplicitMultiplication,
-                                                                    graphEquations.at(j).fn.first};
-                                        lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                                        checkDiscontinuities=true;
-                                        graphsPoints.first.at(j).insert_range(graphsPoints.first.at(j).begin(),lessetB::globals::points.first);
-                                        graphsPoints.second.at(j).insert_range(graphsPoints.second.at(j).begin(),lessetB::globals::points.second);
-                                    }
-                                }
-                                else
-                                {
-                                    graphsPoints.first.at(j)=std::vector<double>();
-                                    graphsPoints.second.at(j)=std::vector<double>();
-                                }
-                            }
-                        if(dXMax>0)
-                            for(size_t j{}; j<graphEquations.size(); j++)
-                            {
-                                if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
-                                {
-                                    if(graphsPoints.first.at(j).size()>0 && graphsPoints.first.at(j).at(graphsPoints.first.at(j).size()-1)<limits.X.Max)
-                                    {
-                                        #ifdef LESSET_INCLUDE_DEBUG
-                                        // if(lessetB::globals::debugCout)
-                                        // {
-                                        //     std::cout<<"Appending to graph [ "<< graphEquations.at(j).eq << " ]\n";
-                                        //     lessetB::globals::debugCoutUsed=true;
-                                        // }
-                                        #endif
-                                        graphEquation=graphEquations.at(j).eq;
-
-                                        lessetB::Options graphOptions{true,
-                                                                    prevLimits.X.Max,
-                                                                    limits.X.Max,
-                                                                    abs(dXMax)/(maxIndividualGraphPoints*dXMaxScreenProportion)*abs(fmin(graphEquations.at(j).timePerPoint.count()/TARGET_PER_POINT_TIME+0.5,MAX_POINT_REDUCTION)),
-                                                                    (aroundTruthinessLeniencyNum),
-                                                                    interpolateDiscontinuities,
-                                                                    prioritizeImplicitMultiplication,
-                                                                    graphEquations.at(j).fn.first};
-                                        lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
-                                        checkDiscontinuities=true;
-                                        graphsPoints.first.at(j).append_range(lessetB::globals::points.first);
-                                        graphsPoints.second.at(j).append_range(lessetB::globals::points.second);
-                                    }
-                                }
-                                else
-                                {
-                                    graphsPoints.first.at(j)=std::vector<double>();
-                                    graphsPoints.second.at(j)=std::vector<double>();
-                                }
-                            }
-
-                    }
-                    // Recalculate when zooming in
-                    else if(timeStationary==0 && graphsPoints.first.size()<MANY_GRAPHS && zoomedIn && !recalculateGraphs)
-                    {
-                        #ifdef LESSET_INCLUDE_DEBUG
-                        if(lessetB::globals::debugCout)
-                        {
-                            std::cout<<"Recalculating from zooming in\n";
-                            lessetB::globals::debugCoutUsed=true;
-                        }
-                        #endif
-                        std::vector<char> wouldIncreasePrecision(graphsPoints.first.size());
-                        size_t i{};
-                        for(auto &xCoordSet : graphsPoints.first)
-                        {
-                            wouldIncreasePrecision[i]=(xCoordSet.size() < 2 ||
-                                (abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(i).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION))
-                                 < abs(xCoordSet[xCoordSet.size()/2+1] - xCoordSet[xCoordSet.size()/2])));
-                            i++;
-                        }
-                        for(size_t j{};
-                            j<graphEquations.size() &&
-                            !(prevLimits.X.Min == limits.X.Min && prevLimits.X.Max == limits.X.Max);
-                            j++)
-                        {
-
-                            if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
-                            {
-                                if(j>=wouldIncreasePrecision.size() || wouldIncreasePrecision.at(j)==true)
+                                if(graphEquations.at(downsizeGraphIndex).fn.first.empty() && !recalculateGraphs && !graphEquations.at(downsizeGraphIndex).disabled && !graphEquations.at(downsizeGraphIndex).eq.empty())
                                 {
                                     #ifdef LESSET_INCLUDE_DEBUG
                                     if(lessetB::globals::debugCout)
                                     {
-                                        std::cout<<"Recalculating graph "<<graphEquations.at(j).eq<<'\n';
+                                        std::cout<<"Recalculate single graph "<< graphEquations.at(downsizeGraphIndex).eq << '\n';
                                         lessetB::globals::debugCoutUsed=true;
                                     }
                                     #endif
-                                    graphEquation=graphEquations.at(j).eq;
-
-                                    lessetB::Options graphOptions{true,
-                                                                limits.X.Min,
-                                                                limits.X.Max,
-                                                                abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) *
-                                                                    (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
-                                                                (aroundTruthinessLeniencyNum),
-                                                                interpolateDiscontinuities,
-                                                                prioritizeImplicitMultiplication,
-                                                                graphEquations.at(j).fn.first};
-                                    lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
+                                    graphEquation=graphEquations.at(downsizeGraphIndex).eq;
+                                    lessetB::Options graphOptions{.graph=true,
+                                                                .xMin=limits.X.Min,
+                                                                .xMax=limits.X.Max,
+                                                                .xStep=abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints) *
+                                                                        (fmin(graphEquations.at(downsizeGraphIndex).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
+                                                                .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                .definesFunction=graphEquations.at(downsizeGraphIndex).fn.first,
+                                                                .graph3D=graphEquations[downsizeGraphIndex].useYZ};
+                                    lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
                                     checkDiscontinuities=true;
-                                    graphsPoints.first[j]=lessetB::globals::points.first;
-                                    graphsPoints.second[j]=lessetB::globals::points.second;
+                                    graphsPoints.first.at(downsizeGraphIndex)=lessetB::globals::points.first;
+                                    graphsPoints.second.first.at(downsizeGraphIndex)=lessetB::globals::points.second.first;
+                                    graphsPoints.second.second.at(downsizeGraphIndex)=lessetB::globals::points.second.second;
+                                }
+                                else
+                                {
+                                    graphsPoints.first.at(downsizeGraphIndex)=std::vector<double>();
+                                    graphsPoints.second.first.at(downsizeGraphIndex)=std::vector<double>();
+                                    graphsPoints.second.second[downsizeGraphIndex]=std::vector<double>();
                                 }
                             }
-                            else
+                        }
+
+                        // Quick, calculate the graph when the user re-enables it!
+                        for(size_t i{}; i<graphEquations.size(); i++)
+                        {
+                            auto &currEq=graphEquations.at(i);
+                            if(!currEq.disabled && graphsPoints.first.at(i).size()<=18 && !currEq.eq.empty() && !currEq.fn.second.definition.empty())
                             {
-                                graphsPoints.first[j]=std::vector<double>();
-                                graphsPoints.second[j]=std::vector<double>();
+                                {
+                                    #ifdef LESSET_INCLUDE_DEBUG
+                                    if(lessetB::globals::debugCout)
+                                    {
+                                        std::cout<<"Reactivating graph "<< currEq.eq << '\n';
+                                        lessetB::globals::debugCoutUsed=true;
+                                    }
+                                    #endif
+                                    graphEquation=currEq.eq;
+                                    lessetB::Options graphOptions{.graph=true,
+                                                                .xMin=limits.X.Min,
+                                                                .xMax=limits.X.Max,
+                                                                .xStep=abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) *
+                                                                    (fmin(currEq.timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
+                                                                .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                .definesFunction=currEq.fn.first,
+                                                                .graph3D=graphEquations[i].useYZ};
+                                    lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
+                                    checkDiscontinuities=true;
+                                    graphsPoints.first.at(i)=lessetB::globals::points.first;
+                                    graphsPoints.second.first.at(i)=lessetB::globals::points.second.first;
+                                    graphsPoints.second.second.at(i)=lessetB::globals::points.second.second;
+                                }
                             }
                         }
-                    }
-                    // Recalculate at a high precision
-                    if(timeStationary==HIGH_PRECISION_DRAW_DELAY || recalculateGraphs)
-                    {
-                        timeStationary=HIGH_PRECISION_DRAW_DELAY;
-                        #ifdef LESSET_INCLUDE_DEBUG
-                        if(lessetB::globals::debugCout)
-                        {
-                            std::cout<<"Recalculating at high precision\n";
-                            lessetB::globals::debugCoutUsed=true;
-                        }
-                        #endif
 
-                        std::vector<char> wouldIncreasePrecision(graphsPoints.first.size());
-                        if(!recalculateGraphs)
+
+                        // Prepend/Append to graph
+                        if(timeStationary==0 && graphsPoints.first.size()<MANY_GRAPHS && !zoomedIn && !recalculateGraphs)
                         {
+                            const double dXMin{limits.X.Min-prevLimits.X.Min};
+                            const double dXMinScreenProportion{abs(dXMin)/(limits.X.Max-limits.X.Min)};
+
+                            const double dXMax{limits.X.Max-prevLimits.X.Max};
+                            const double dXMaxScreenProportion{abs(dXMax)/(limits.X.Max-limits.X.Min)};
+                            if(dXMin<0)
+                                for(size_t j{}; j<graphEquations.size(); j++)
+                                {
+                                    if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
+                                    {
+                                        if(graphsPoints.first.at(j).size()>0 && graphsPoints.first.at(j).at(0)>limits.X.Min)
+                                        {
+                                            #ifdef LESSET_INCLUDE_DEBUG
+                                            // if(lessetB::globals::debugCout)
+                                            // {
+                                            //     std::cout<<"Prepending to graph "<< graphEquations.at(j).eq << '\n';
+                                            //     lessetB::globals::debugCoutUsed=true;
+                                            // }
+                                            #endif
+                                            graphEquation=graphEquations.at(j).eq;
+
+                                            lessetB::Options graphOptions{.graph=true,
+                                                                        .xMin=limits.X.Min,
+                                                                        .xMax=prevLimits.X.Min,
+                                                                        .xStep=abs(dXMin)/(maxIndividualGraphPoints*dXMinScreenProportion)*(fmin(graphEquations.at(j).timePerPoint.count()/TARGET_PER_POINT_TIME+0.5,MAX_POINT_REDUCTION)),
+                                                                        .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                        .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                        .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                        .definesFunction=graphEquations.at(j).fn.first,
+                                                                        .graph3D=graphEquations[j].useYZ};
+                                            lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
+                                            checkDiscontinuities=true;
+                                            graphsPoints.first.at(j).insert_range(graphsPoints.first.at(j).begin(),lessetB::globals::points.first);
+                                            graphsPoints.second.first.at(j).insert_range(graphsPoints.second.first.at(j).begin(),lessetB::globals::points.second.first);
+                                            graphsPoints.second.second.at(j).insert_range(graphsPoints.second.second.at(j).begin(),lessetB::globals::points.second.second);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        graphsPoints.first.at(j)=std::vector<double>();
+                                        graphsPoints.second.first.at(j)=std::vector<double>();
+                                        graphsPoints.second.second[j]=std::vector<double>();
+                                    }
+                                }
+                            if(dXMax>0)
+                                for(size_t j{}; j<graphEquations.size(); j++)
+                                {
+                                    if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
+                                    {
+                                        if(graphsPoints.first.at(j).size()>0 && graphsPoints.first.at(j).at(graphsPoints.first.at(j).size()-1)<limits.X.Max)
+                                        {
+                                            #ifdef LESSET_INCLUDE_DEBUG
+                                            // if(lessetB::globals::debugCout)
+                                            // {
+                                            //     std::cout<<"Appending to graph [ "<< graphEquations.at(j).eq << " ]\n";
+                                            //     lessetB::globals::debugCoutUsed=true;
+                                            // }
+                                            #endif
+                                            graphEquation=graphEquations.at(j).eq;
+
+                                            lessetB::Options graphOptions{.graph=true,
+                                                                        .xMin=prevLimits.X.Max,
+                                                                        .xMax=limits.X.Max,
+                                                                        .xStep=abs(dXMax)/(maxIndividualGraphPoints*dXMaxScreenProportion)*abs(fmin(graphEquations.at(j).timePerPoint.count()/TARGET_PER_POINT_TIME+0.5,MAX_POINT_REDUCTION)),
+                                                                        .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                        .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                        .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                        .definesFunction=graphEquations.at(j).fn.first,
+                                                                        .graph3D=graphEquations[j].useYZ};
+                                            lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
+                                            checkDiscontinuities=true;
+                                            graphsPoints.first.at(j).append_range(lessetB::globals::points.first);
+                                            graphsPoints.second.first.at(j).append_range(lessetB::globals::points.second.first);
+                                            graphsPoints.second.second.at(j).append_range(lessetB::globals::points.second.second);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        graphsPoints.first.at(j)=std::vector<double>();
+                                        graphsPoints.second.first.at(j)=std::vector<double>();
+                                        graphsPoints.second.second[j]=std::vector<double>();
+                                    }
+                                }
+
+                        }
+                        // Recalculate when zooming in
+                        else if(timeStationary==0 && graphsPoints.first.size()<MANY_GRAPHS && zoomedIn && !recalculateGraphs)
+                        {
+                            #ifdef LESSET_INCLUDE_DEBUG
+                            if(lessetB::globals::debugCout)
+                            {
+                                std::cout<<"Recalculating from zooming in\n";
+                                lessetB::globals::debugCoutUsed=true;
+                            }
+                            #endif
+                            std::vector<char> wouldIncreasePrecision(graphsPoints.first.size());
                             size_t i{};
                             for(auto &xCoordSet : graphsPoints.first)
                             {
                                 wouldIncreasePrecision[i]=(xCoordSet.size() < 2 ||
-                                    (abs(limits.X.Max - limits.X.Min) / maxIndividualGraphPoints * minimumPrecision *
-                                    (fmin(graphEquations.at(i).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION))
+                                    (abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) * (fmin(graphEquations.at(i).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION))
                                     < abs(xCoordSet[xCoordSet.size()/2+1] - xCoordSet[xCoordSet.size()/2])));
                                 i++;
                             }
-                        }
-                        else wouldIncreasePrecision.clear();
-                        if((activeEquationsSize>=MANY_GRAPHS && drawMany_Graphs) || activeEquationsSize<MANY_GRAPHS)
-                        {
-                            for(size_t j{}; j<graphEquations.size(); j++)
+                            for(size_t j{};
+                                j<graphEquations.size() &&
+                                !(prevLimits.X.Min == limits.X.Min && prevLimits.X.Max == limits.X.Max);
+                                j++)
                             {
 
                                 if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
                                 {
-                                    if(j>=wouldIncreasePrecision.size() || wouldIncreasePrecision.at(j)==true || recalculateGraphs)
+                                    if(j>=wouldIncreasePrecision.size() || wouldIncreasePrecision.at(j)==true)
                                     {
                                         #ifdef LESSET_INCLUDE_DEBUG
                                         if(lessetB::globals::debugCout)
@@ -2605,142 +3072,229 @@ int main(int argc, char **argv)
                                         }
                                         #endif
                                         graphEquation=graphEquations.at(j).eq;
-                                        lessetB::Options graphOptions{true,
-                                                                    limits.X.Min,
-                                                                    limits.X.Max,
-                                                                    abs(limits.X.Max - limits.X.Min) / maxIndividualGraphPoints * minimumPrecision *
+
+                                        lessetB::Options graphOptions{.graph=true,
+                                                                    .xMin=limits.X.Min,
+                                                                    .xMax=limits.X.Max,
+                                                                    .xStep=abs(limits.X.Max - limits.X.Min) / (maxIndividualGraphPoints / 10.) *
                                                                         (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
-                                                                    (aroundTruthinessLeniencyNum),
-                                                                    interpolateDiscontinuities,
-                                                                    prioritizeImplicitMultiplication,
-                                                                    graphEquations.at(j).fn.first};
-                                        lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothing,instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations);
+                                                                    .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                    .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                    .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                    .definesFunction=graphEquations.at(j).fn.first,
+                                                                    .graph3D=graphEquations[j].useYZ};
+                                        lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
                                         checkDiscontinuities=true;
                                         graphsPoints.first[j]=lessetB::globals::points.first;
-                                        graphsPoints.second[j]=lessetB::globals::points.second;
+                                        graphsPoints.second.first[j]=lessetB::globals::points.second.first;
+                                        graphsPoints.second.second[j]=lessetB::globals::points.second.second;
                                     }
                                 }
                                 else
                                 {
                                     graphsPoints.first[j]=std::vector<double>();
-                                    graphsPoints.second[j]=std::vector<double>();
+                                    graphsPoints.second.first[j]=std::vector<double>();
+                                    graphsPoints.second.second[j]=std::vector<double>();
                                 }
                             }
                         }
-                    }
-
-                    ImPlotSpec spec{};
-                    spec.Flags=ImPlotItemFlags_NoFit;
-                    spec.LineWeight=2.f;
-                    ImPlotPoint mousePointTextLocation;
-                    SpecialPoint closestSpecialPointToCursor;
-                    bool hasShownMousePointText{};
-                    for(size_t j{}; j<graphsPoints.first.size(); j++) // Disconnect discontinuities and hand points to ImPlot
-                    {
-
-                        if(!isCurrentPlotHidden()) graphEquations.at(j).disabled=false;
-                        if((graphEquations.size()>=MANY_GRAPHS && timeStationary<HIGH_PRECISION_DRAW_DELAY) || (graphEquations.size()>=MANY_GRAPHS && !drawMany_Graphs)) break;
-                        if(lessetB::isEmptyEquation(graphEquations.at(j).eq) || !graphEquations.at(j).fn.first.empty())
+                        // Recalculate at a high precision
+                        if(timeStationary==HIGH_PRECISION_DRAW_DELAY || recalculateGraphs)
                         {
-                            continue;
-                        }
-                        if(graphEquations.size()<MANY_GRAPHS && !interpolateDiscontinuities)
-                        {
-                            for(size_t i{}; i<graphsPoints.first.at(j).size() && (checkDiscontinuities || recalculateGraphs || recalculateGraphIndex==j || timeStationary==0 || timeStationary==HIGH_PRECISION_DRAW_DELAY); i++)
+                            timeStationary=HIGH_PRECISION_DRAW_DELAY;
+                            #ifdef LESSET_INCLUDE_DEBUG
+                            if(lessetB::globals::debugCout)
                             {
-                                if(i+1<graphsPoints.first.at(j).size())
+                                std::cout<<"Recalculating at high precision\n";
+                                lessetB::globals::debugCoutUsed=true;
+                            }
+                            #endif
+
+                            std::vector<char> wouldIncreasePrecision(graphsPoints.first.size());
+                            if(!recalculateGraphs)
+                            {
+                                size_t i{};
+                                for(auto &xCoordSet : graphsPoints.first)
                                 {
-                                    if(graphsPoints.first.at(j).at(i)>graphsPoints.first.at(j).at(i+1))
+                                    wouldIncreasePrecision[i]=(xCoordSet.size() < 2 ||
+                                        (abs(limits.X.Max - limits.X.Min) / maxIndividualGraphPoints * minimumPrecision *
+                                        (fmin(graphEquations.at(i).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION))
+                                        < abs(xCoordSet[xCoordSet.size()/2+1] - xCoordSet[xCoordSet.size()/2])));
+                                    i++;
+                                }
+                            }
+                            else wouldIncreasePrecision.clear();
+                            if((activeEquationsSize>=MANY_GRAPHS && drawMany_Graphs) || activeEquationsSize<MANY_GRAPHS)
+                            {
+                                for(size_t j{}; j<graphEquations.size(); j++)
+                                {
+
+                                    if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
                                     {
-                                        graphsPoints.second.at(j).erase(graphsPoints.second.at(j).begin()+i);
-                                        graphsPoints.first.at(j).erase(graphsPoints.first.at(j).begin()+i);
+                                        if(j>=wouldIncreasePrecision.size() || wouldIncreasePrecision.at(j)==true || recalculateGraphs)
+                                        {
+                                            #ifdef LESSET_INCLUDE_DEBUG
+                                            if(lessetB::globals::debugCout)
+                                            {
+                                                std::cout<<"Recalculating graph "<<graphEquations.at(j).eq<<'\n';
+                                                lessetB::globals::debugCoutUsed=true;
+                                            }
+                                            #endif
+                                            graphEquation=graphEquations.at(j).eq;
+                                            lessetB::Options graphOptions{.graph=true,
+                                                                        .xMin=limits.X.Min,
+                                                                        .xMax=limits.X.Max,
+                                                                        .xStep=abs(limits.X.Max - limits.X.Min) / maxIndividualGraphPoints * minimumPrecision *
+                                                                            (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,MAX_POINT_REDUCTION)),
+                                                                        .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                                        .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                                        .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                                        .definesFunction=graphEquations.at(j).fn.first,
+                                                                        .graph3D=graphEquations[j].useYZ};
+                                            lessetB::evaluateEquation(graphOptions,true,false,graphEquation,nothing,nothingStr,instances[currInst].customSymbols);
+                                            checkDiscontinuities=true;
+                                            graphsPoints.first[j]=lessetB::globals::points.first;
+                                            graphsPoints.second.first[j]=lessetB::globals::points.second.first;
+                                            graphsPoints.second.second[j]=lessetB::globals::points.second.second;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        graphsPoints.first[j]=std::vector<double>();
+                                        graphsPoints.second.first[j]=std::vector<double>();
+                                        graphsPoints.second.second[j]=std::vector<double>();
                                     }
                                 }
-                                if(i>0 && i<graphsPoints.first.at(j).size()-2)
+                            }
+                        }
+
+                        ImPlotSpec spec{};
+                        spec.Flags=ImPlotItemFlags_NoFit;
+                        spec.LineWeight=2.f;
+                        ImPlotPoint mousePointTextLocation;
+                        SpecialPoint closestSpecialPointToCursor;
+                        bool hasShownMousePointText{};
+                        for(size_t j{}; j<graphsPoints.first.size(); j++) // Disconnect discontinuities and hand points to ImPlot
+                        {
+
+                            if(!isCurrentPlotHidden()) graphEquations.at(j).disabled=false;
+                            if((graphEquations.size()>=MANY_GRAPHS && timeStationary<HIGH_PRECISION_DRAW_DELAY) || (graphEquations.size()>=MANY_GRAPHS && !drawMany_Graphs)) break;
+                            if(lessetB::isEmptyEquation(graphEquations.at(j).eq) || !graphEquations.at(j).fn.first.empty())
+                            {
+                                continue;
+                            }
+                            if(graphEquations.size()<MANY_GRAPHS && !interpolateDiscontinuities)
+                            {
+                                for(size_t i{}; i<graphsPoints.first.at(j).size() && (checkDiscontinuities || recalculateGraphs || recalculateGraphIndex==j || timeStationary==0 || timeStationary==HIGH_PRECISION_DRAW_DELAY); i++)
                                 {
-                                    const float previousDifference = (graphsPoints.second.at(j).at(i)-graphsPoints.second.at(j).at(i-1)) / (graphsPoints.first.at(j).at(i)-graphsPoints.first.at(j).at(i-1));
-                                    const float difference = (graphsPoints.second.at(j).at(i+1)-graphsPoints.second.at(j).at(i)) / (graphsPoints.first.at(j).at(i+1)-graphsPoints.first.at(j).at(i));
-                                    const float nextDifference = (graphsPoints.second.at(j).at(i+2)-graphsPoints.second.at(j).at(i+1)) / (graphsPoints.first.at(j).at(i+2)-graphsPoints.first.at(j).at(i+1));
-
-                                    // Since this is merely an approximation of the derivative, it'll go crazy at a discontinuity, which is why the following conditions work.
-                                    if(!interpolateDiscontinuities &&
-                                       ((difference != 0 && previousDifference == 0) ||
-                                        // get rid of the next line if able
-                                        (abs(difference) > abs(previousDifference) * MAX_CHANGE_FACTOR_SECOND && abs(difference) > abs(nextDifference) * MAX_CHANGE_FACTOR_SECOND) ||
-                                        (
-                                            (difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference > 0) ||
-                                            (difference < previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference < 0) ||
-                                            (difference > -previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference > 0) ||
-                                            (-difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference < 0)
-                                        )) &&
-                                       abs(difference) / abs(limits.Y.Max - limits.Y.Min) > 0.03 // Don't see differences near 0 as discontinuities
-                                    )
+                                    if(i+1<graphsPoints.first.at(j).size())
                                     {
-                                        if(!isNoisy(graphsPoints.first.at(j),graphsPoints.second.at(j),i,g_maxIndividualGraphPointsMultiplier))
+                                        if(graphsPoints.first.at(j).at(i)>graphsPoints.first.at(j).at(i+1))
                                         {
-                                            // Basically prevent ImPlot from interpolating between points
-                                            graphsPoints.second.at(j).at(i)=NAN;
-                                            // if(graphEquations.size()>20)
-                                            // {
-                                            //     graphsPoints.second.at(j).at(i)=NAN;
-                                            // }
-                                            // else
-                                            // {
+                                            graphsPoints.second.first.at(j).erase(graphsPoints.second.first.at(j).begin()+i);
+                                            graphsPoints.first.at(j).erase(graphsPoints.first.at(j).begin()+i);
+                                        }
+                                    }
+                                    if(i>0 && i<graphsPoints.first.at(j).size()-2)
+                                    {
+                                        const float previousDifference = (graphsPoints.second.first.at(j).at(i)-graphsPoints.second.first.at(j).at(i-1)) / (graphsPoints.first.at(j).at(i)-graphsPoints.first.at(j).at(i-1));
+                                        const float difference = (graphsPoints.second.first.at(j).at(i+1)-graphsPoints.second.first.at(j).at(i)) / (graphsPoints.first.at(j).at(i+1)-graphsPoints.first.at(j).at(i));
+                                        const float nextDifference = (graphsPoints.second.first.at(j).at(i+2)-graphsPoints.second.first.at(j).at(i+1)) / (graphsPoints.first.at(j).at(i+2)-graphsPoints.first.at(j).at(i+1));
 
-                                            //     graphsPoints.second.at(j).insert(graphsPoints.second.at(j).cbegin()+i,NAN);
-                                            //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i,NAN);
-                                            //     i++;
-                                            //     graphsPoints.second.at(j).insert(graphsPoints.second.at(j).cbegin()+i+1,NAN);
-                                            //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i+1,NAN);
-                                            //     i++;
-                                            // }
+                                        // Since this is merely an approximation of the derivative, it'll go crazy at a discontinuity, which is why the following conditions work.
+                                        if(!interpolateDiscontinuities &&
+                                        ((difference != 0 && previousDifference == 0) ||
+                                            // get rid of the next line if able
+                                            (abs(difference) > abs(previousDifference) * MAX_CHANGE_FACTOR_SECOND && abs(difference) > abs(nextDifference) * MAX_CHANGE_FACTOR_SECOND) ||
+                                            (
+                                                (difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference > 0) ||
+                                                (difference < previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference < 0) ||
+                                                (difference > -previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference > 0) ||
+                                                (-difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference < 0)
+                                            )) &&
+                                        abs(difference) / abs(limits.Y.Max - limits.Y.Min) > 0.03 // Don't see differences near 0 as discontinuities
+                                        )
+                                        {
+                                            if(!isNoisy(graphsPoints.first.at(j),graphsPoints.second.first.at(j),i,g_graphResolution))
+                                            {
+                                                // Basically prevent ImPlot from interpolating between points
+                                                graphsPoints.second.first.at(j).at(i)=NAN;
+                                                // if(graphEquations.size()>20)
+                                                // {
+                                                //     graphsPoints.second.first.at(j).at(i)=NAN;
+                                                // }
+                                                // else
+                                                // {
+
+                                                //     graphsPoints.second.first.at(j).insert(graphsPoints.second.first.at(j).cbegin()+i,NAN);
+                                                //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i,NAN);
+                                                //     i++;
+                                                //     graphsPoints.second.first.at(j).insert(graphsPoints.second.first.at(j).cbegin()+i+1,NAN);
+                                                //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i+1,NAN);
+                                                //     i++;
+                                                // }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        spec.LineColor=graphEquations.at(j).col;
-                        if(timeStationary<HIGH_PRECISION_DRAW_DELAY) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.first.at(j).cbegin()), &(*graphsPoints.second.at(j).cbegin()), graphsPoints.second.at(j).size(),spec);
-                        else if((drawMany_Graphs && graphEquations.size()>=MANY_GRAPHS) || graphEquations.size()<MANY_GRAPHS) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.first.at(j).cbegin()), &(*graphsPoints.second.at(j).cbegin()), graphsPoints.second.at(j).size(),spec);
-
-
-                        ImPlotSpec pointsSpec{};
-                        pointsSpec.Flags=ImPlotItemFlags_NoFit;
-                        pointsSpec.MarkerLineColor=ImVec4{0,0,0,.7};
-                        pointsSpec.MarkerFillColor=ImVec4(1,1,1,1);
-                        if(!isPreviousPlotHidden())
-                        {
-                            graphEquations.at(j).disabled=false;
-                            if(g_markSpecialPoints && activeEquationsSize < 25 &&  ImPlot::IsPlotHovered())
+                            spec.LineColor=graphEquations.at(j).col;
+                            spec.MarkerFillColor=spec.LineColor;
+                            spec.MarkerLineColor=spec.LineColor;
+                            spec.FillColor=graphEquations.at(j).col;
+                            if(!graphEquations[j].useYZ)
                             {
-                                auto temp=markPoints(graphEquations, timeStationary, graphsPoints, options, limits, j, pointsSpec, hasShownMousePointText,closestSpecialPointToCursor);
-                                if(temp.x==temp.x)
-                                {
-                                    mousePointTextLocation=temp;
-                                }
+                                if(timeStationary<HIGH_PRECISION_DRAW_DELAY) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.first.at(j).cbegin()), &(*graphsPoints.second.first.at(j).cbegin()), graphsPoints.second.first.at(j).size(),spec);
+                                else if((drawMany_Graphs && graphEquations.size()>=MANY_GRAPHS) || graphEquations.size()<MANY_GRAPHS) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.first.at(j).cbegin()), &(*graphsPoints.second.first.at(j).cbegin()), graphsPoints.second.first.at(j).size(),spec);
                             }
+                            else
+                            {
+                                if(timeStationary<HIGH_PRECISION_DRAW_DELAY) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.second.first.at(j).cbegin()), &(*graphsPoints.second.second.at(j).cbegin()), graphsPoints.second.first.at(j).size(),spec);
+                                else if((drawMany_Graphs && graphEquations.size()>=MANY_GRAPHS) || graphEquations.size()<MANY_GRAPHS) ImPlot::PlotLine(std::string(graphEquations.at(j).eq+"##"+std::to_string(j)).c_str(), &(*graphsPoints.second.first.at(j).cbegin()), &(*graphsPoints.second.second.at(j).cbegin()), graphsPoints.second.first.at(j).size(),spec);
+                            }
+
+                            ImPlotSpec pointsSpec{};
+                            pointsSpec.Flags=ImPlotItemFlags_NoFit;
+                            pointsSpec.MarkerLineColor=ImVec4{0,0,0,.7};
+                            pointsSpec.MarkerFillColor=ImVec4(1,1,1,1);
+                            if(!graphEquations[j].useYZ)
+                            {
+                                if(!isPreviousPlotHidden())
+                                {
+                                    graphEquations.at(j).disabled=false;
+                                    if(g_markSpecialPoints && activeEquationsSize < 25 &&  ImPlot::IsPlotHovered())
+                                    {
+                                        auto temp=markPoints(graphEquations, timeStationary, graphsPoints, options, limits, j, pointsSpec, hasShownMousePointText,closestSpecialPointToCursor);
+                                        if(temp.x==temp.x)
+                                        {
+                                            mousePointTextLocation=temp;
+                                        }
+                                    }
+                                }
+                                else graphEquations.at(j).disabled=true;
+                            }
+                            else if(isPreviousPlotHidden()) graphEquations.at(j).disabled=true;
                         }
-                        else graphEquations.at(j).disabled=true;
+                        if(!closestSpecialPointToCursor.eq.empty())
+                        {
+
+                            bool textBelow = mousePointTextLocation.y+limits.Y.Max>closestSpecialPointToCursor.y;
+                            ImPlot::PushStyleColor(ImPlotCol_InlayText,closestSpecialPointToCursor.col);
+                            std::string coordsFormatted = formatCoords(GraphEquation(closestSpecialPointToCursor.eq), closestSpecialPointToCursor.x, closestSpecialPointToCursor.y, options);
+                            ImPlot::PlotText(coordsFormatted.c_str(), closestSpecialPointToCursor.x, closestSpecialPointToCursor.y, ImVec2(0, 30*(2*textBelow-1)));
+                            ImPlot::PushStyleColor(ImPlotCol_InlayText,ImVec4(1,1,1,1));
+                        }
                     }
-                    if(!closestSpecialPointToCursor.eq.empty())
+
+                    if(g_showAxes)
                     {
-
-                        bool textBelow = mousePointTextLocation.y+limits.Y.Max>closestSpecialPointToCursor.y;
-                        ImPlot::PushStyleColor(ImPlotCol_InlayText,closestSpecialPointToCursor.col);
-                        std::string coordsFormatted = formatCoords(GraphEquation(closestSpecialPointToCursor.eq), closestSpecialPointToCursor.x, closestSpecialPointToCursor.y, options);
-                        ImPlot::PlotText(coordsFormatted.c_str(), closestSpecialPointToCursor.x, closestSpecialPointToCursor.y, ImVec2(0, 30*(2*textBelow-1)));
-                        ImPlot::PushStyleColor(ImPlotCol_InlayText,ImVec4(1,1,1,1));
+                        displayAxisUI();
+                        displayGridUI(limits);
                     }
+                    if(g_showLimits) displayLimitsUI(limits,options);
+                    ImPlot::EndPlot();
                 }
-
-                if(g_showAxes)
-                {
-                    displayAxisUI();
-                    displayGridUI(limits);
-                }
-                if(g_showLimits) displayLimitsUI(limits,options);
-                ImPlot::EndPlot();
             }
 
             if(defaultFirstGraphColor && graphEquations.size()>0) // Adjust first graph color with color changes if left default
@@ -2750,6 +3304,11 @@ int main(int argc, char **argv)
                 graphEquations.at(0).col.w=alpha;
             }
             recalculateGraphs=false;
+            g_ranScriptThisFrame=false;
+
+            // Can't be too safe, right
+            lessetB::globals::tokenMemory.clear();
+            lessetB::globals::tempLists.clear();
             ImGui::End();
         }
         #ifdef LESSET_INCLUDE_DEBUG
@@ -2763,13 +3322,22 @@ int main(int argc, char **argv)
         // Present Main Platform Window
         if (!main_is_minimized) FramePresent(wd);
         if(!main_is_minimized && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Q)) break;
+        if(!secret_vsync)
+        {
+            while (glfwGetTime() < lastTime + 1.0/targetFPS)
+            {
+            }
+            lastTime += 1.0/targetFPS;
+        }
 
         firstFrame=false;
     }
     // Cleanup
     std::cout<<"\nBye Bye!\n";
-    err = vkDeviceWaitIdle(g_Device);    check_vk_result(err);    ImGui_ImplVulkan_Shutdown();    ImGui_ImplGlfw_Shutdown();    ImPlot::DestroyContext();    ImGui::DestroyContext();CleanupVulkanWindow(&g_MainWindowData);CleanupVulkan();glfwDestroyWindow(window);glfwTerminate();
-    writeSave(options);
+    err = vkDeviceWaitIdle(g_Device);    check_vk_result(err);    ImGui_ImplVulkan_Shutdown();    ImGui_ImplGlfw_Shutdown();
+    ImPlot3D::DestroyContext();
+    ImPlot3D::DestroyContext();    ImGui::DestroyContext();CleanupVulkanWindow(&g_MainWindowData);CleanupVulkan();glfwDestroyWindow(window);glfwTerminate();
+    writeSave(options,g_formatterFlags);
     return 0;
 }
 
@@ -2885,6 +3453,74 @@ void writeGraphsScript(const std::string &path,const std::vector<GraphEquation> 
     script.flush();
 }
 
+void writeInstanceDataScript(const std::string &path, const Instance &inst, const std::map<std::string, std::string> &resultHistory, const exportDataFlags flags)
+{
+    std::ofstream script(path);
+
+    using enum exportDataFlags;
+    if(std::to_underlying(flags&VARIABLES))
+        for(const auto &item : inst.customSymbols.m_variables)
+        {
+            script << "let " << item.first << " = " << item.second << '\n';
+        }
+    script<<'\n';
+    if(std::to_underlying(flags&LISTS))
+        for(const auto &item : inst.customSymbols.m_lists)
+        {
+            script << "list " << item.first << " = list(";
+            for(size_t i{}; i<item.second.m_values.size(); i++)
+            {
+                const auto &val = item.second.get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(i);
+                script<<val;
+                if(i+1<item.second.m_values.size())
+                {
+                    script<<", ";
+                }
+                else script << ")\n";
+            }
+        }
+    script<<'\n';
+
+    if(std::to_underlying(flags&OPERATORS))
+        for(const auto &item : inst.customSymbols.m_operations)
+        {
+            script << "op " << item.first<<'(';
+            for(size_t i{}; i<item.second.m_argNames.size(); i++)
+            {
+                script<<item.second.m_argNames[i];
+                if(!item.second.m_argNames[1].empty() && i==0) script<<',';
+                else if(i==1) script<<')';
+            }
+            // 1 and 3 are right-associative
+            // 0 or 1 are prefix, 2 or 3 are postfix
+            using enum lessetB::operatorAttributes;
+            int scriptInfo = !!(item.second.m_info&U_POSTFIX)*2+!!(item.second.m_info&R_ASSOCIATIVE);
+            script<<'['<<scriptInfo<<','<<std::to_string(item.second.m_precedence-3)<<']'<<" = "<<item.second.m_def<<'\n';
+        }
+    script<<'\n';
+    if(std::to_underlying(flags&FUNCTIONS))
+        for(const auto &item : inst.customSymbols.m_functions)
+        {
+            script<<"fn "<< item.first << "(";
+            for(size_t i{}; i<item.second.argNames.size(); i++)
+            {
+                script<<item.second.argNames.at(i);
+                if(i+1<item.second.argNames.size()) script<<',';
+            }
+            script<<") = "<<item.second.definition;
+            script<<'\n';
+        }
+
+    script<<'\n';
+    if(std::to_underlying(flags&HISTORY))
+    {
+        for(const auto &item : resultHistory)
+        {
+            script<<'# '<<item.first<<" = "<<item.second<<'\n';
+        }
+    }
+    script.flush();
+}
 
 void writeGraphsScript(const std::string &path,const std::vector<GraphEquation> &graphEquations, const std::string &filename)
 {
@@ -2918,7 +3554,7 @@ void writeGraphsScript(const std::string &path,const std::vector<GraphEquation> 
 
     }
 
-    std::cout<<std::filesystem::relative(path)<<std::endl;
+    std::cout<<std::filesystem::relative(path)<<'\n';
 
     if(std::filesystem::exists(std::filesystem::relative(path)))
     {
@@ -2932,28 +3568,35 @@ void writeGraphsScript(const std::string &path,const std::vector<GraphEquation> 
     script.flush();
 }
 
-void writeSave(lessetB::Options &options)
+void writeSave(lessetB::Options &options, const formatterFlags flags)
 {
     if(std::filesystem::exists("LessetSave.txt"))
     {
         std::filesystem::remove("LessetSave.txt");
     }
     std::ofstream settings("LessetSave.txt");
+    settings<<std::dec;
     settings<<
             lessetB::globals::useDecimalComma<<" <= Use decimal comma\n"<<
-            options.prettyPrinting<<" <= Pretty printing\n"<<
+            options.prettyPrinting<<" <= Pretty output\n"<<
             options.prioritizeImplicitMultiplication<<" <= Prioritize implicit multiplication\n"<<
             lessetB::globals::separator<<" <= Separator character for digit groups (this may be a space!)\n"<<
             lessetB::globals::decimalPrecision<<" <= Precision\n"<<
-            g_maxIndividualGraphPointsMultiplier<<" <= Graphing resolution (1-5)\n"<<
-            g_showAxes<<" <= Show Axes in Plot\n"<<
+            g_graphResolution<<" <= Graphing resolution (1-5)\n"<<
+            g_showAxes<<" <= Show axes in plot\n"<<
             g_showLimits<<" <= Show limits of plot view\n"<<
             g_markSpecialPoints<< " <= Mark special points\n"<<
-            g_formatInput<< " <= Format Input\n";
+            g_formatInput<< " <= Format input\n"<<
+            options.fractions<< " <= Output fractions\n"<<
+            options.aroundTruthinessLeniency.real().str(lessetB::maxPrecision-1)<< " <= Leniency for ≈\n"<<
+            static_cast<size_t>(flags)<< " <= Formatter flags (good luck editing these in this file)\n"<<
+            g_grid3D<< " <= 3D Grid\n"<<
+            lessetB::globals::oneIndexing<<" <= One-indexing\n"<<
+            g_shade3D<<" <= Shade Plots in 3D\n";
     settings.close();
 }
 
-void readSave(lessetB::Options &options)
+void readSave(lessetB::Options &options,formatterFlags &flags)
 {
     if(!std::filesystem::exists("LessetSave.txt")) return;
     if(!std::filesystem::is_regular_file("LessetSave.txt")) return;
@@ -2998,7 +3641,7 @@ void readSave(lessetB::Options &options)
 
     int resolution = (resolutionChar-'0')%6;
     if(resolution<=0) resolution=2;
-    g_maxIndividualGraphPointsMultiplier=resolution;
+    g_graphResolution=resolution;
 
     for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
 
@@ -3014,9 +3657,9 @@ void readSave(lessetB::Options &options)
 
     for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
 
-    char markPoints = settings.get();
+    char markPointsChar = settings.get();
     if(settings.fail()) return;
-    g_markSpecialPoints=!!(markPoints-'0');
+    g_markSpecialPoints=!!(markPointsChar-'0');
 
 
     for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
@@ -3025,6 +3668,58 @@ void readSave(lessetB::Options &options)
     if(settings.fail()) return;
     g_formatInput=!!(format-'0');
 
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+
+    char fractions = settings.get();
+    if(settings.fail()) return;
+    options.fractions=!!(fractions-'0');
+
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+    if(settings.fail()) return;
+
+    bool seenDecimalPoint{};
+    char curr = settings.get();
+    std::string aroundTruthinessLeniency;
+    for(size_t i{}; (!settings.fail() && std::isdigit(curr)) || ( settings.peek() && curr=='.' && !seenDecimalPoint && std::isdigit(settings.peek()) && i<102 ); i++)
+    {
+        if(curr=='.') seenDecimalPoint=true;
+        aroundTruthinessLeniency.push_back(curr);
+        curr = settings.get();
+    }
+    options.aroundTruthinessLeniency=boost::multiprecision::cpp_complex<lessetB::maxPrecision>(aroundTruthinessLeniency);
+
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+    if(settings.fail()) return;
+
+    std::string flagsStr;
+    for(size_t i{}; i<3; i++)
+    {
+        char c = settings.get();
+        if(settings.fail()) return;
+        if(!std::isdigit(c)) break;
+        else flagsStr.push_back(c);
+    }
+
+    if(flagsStr.length())
+        flags=static_cast<formatterFlags>(std::stoul(flagsStr));
+
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+
+    char grid3D = settings.get();
+    if(settings.fail()) return;
+    g_grid3D=!!(grid3D-'0');
+
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+
+    char dumbIndexing = settings.get();
+    if(settings.fail()) return;
+    lessetB::globals::oneIndexing=!!(dumbIndexing-'0');
+
+    for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
+
+    char shade3D = settings.get();
+    if(settings.fail()) return;
+    g_shade3D=!!(shade3D-'0');
 }
 
 int addClosingParentheses(std::string &equation)
@@ -3095,7 +3790,81 @@ void cleanWhitespace(std::string &input)
     }
 
 }
-void addSeparatorsAfterFunctions(std::string &input, const Instance &instance, std::string separator)
+void addSeparatorsAfterArgSeparators(std::string &input, const std::string &separator)
+{
+    std::u32string uStr(input.begin(),input.end());
+    for(size_t i{1}; i<uStr.length(); i++)
+    {
+        if(((uStr[i-1] == U',' && !lessetB::globals::useDecimalComma) || (uStr[i-1] == U';' && lessetB::globals::useDecimalComma)) &&
+           uStr.find(std::u32string(separator.begin(), separator.end()), i) != i)
+        {
+            uStr.insert(i, std::u32string(separator.begin(),separator.end()));
+            input.insert(i, separator);
+            i+=separator.length()-1;
+        }
+    }
+}
+bool skipIfFunctionAt(size_t &index, const std::string &input, const lessetB::CustomSymbols &customSymbols)
+{
+    std::string candidate;
+    size_t checkLength{MAX_KEYWORD_LENGTH};
+    if(checkLength > input.length() - index) checkLength = input.length() - index;
+
+    for(; checkLength > 0; checkLength--)
+    {
+        candidate = input.substr(index, checkLength);
+        if(lessetB::globals::multiArgFunctions.contains(candidate) ||
+           (lessetB::globals::symbols.contains(candidate) && lessetB::globals::symbols.at(candidate) == lessetB::tokenType::FUNCTION) ||
+           customSymbols.m_functions.contains(candidate) ||
+           (customSymbols.m_operations.contains(candidate) && customSymbols.m_operations.at(candidate).m_info == lessetB::FUNCTION_LIKE))
+        {
+            index += candidate.length();
+            candidate.clear();
+            return true;
+        }
+    }
+    return false;
+}
+void addSeparatorsAroundParentheses(std::string &input, const std::string &separator, const formatterFlags flags,
+                                    const lessetB::CustomSymbols &customSymbols)
+{
+    std::u32string uStr(input.begin(),input.end());
+    for(size_t i{}; i<uStr.length(); i++)
+    {
+        // Stop outside parentheses from adding space between functions and their argument parentheses ( prevent sin(5) -> sin (5) )
+        bool skipLeftOuter = !skipIfFunctionAt(i, input, customSymbols);
+        if(i==0) continue;
+        if(skipLeftOuter && flags & SPACES_PARENTHESES_OUTSIDE && uStr[i] == U'(' &&
+           uStr.find(std::u32string(separator.begin(), separator.end()), i - separator.length()) != i - separator.length())
+        {
+            uStr.insert(i, std::u32string(separator.begin(),separator.end()));
+            input.insert(i, separator);
+            i+=separator.length();
+        }
+        if(uStr[i - 1] == U'(' && flags & SPACES_PARENTHESES_INSIDE && uStr.find(std::u32string(separator.begin(), separator.end()), i) != i)
+        {
+            uStr.insert(i, std::u32string(separator.begin(),separator.end()));
+            input.insert(i, separator);
+            i+=separator.length()-1;
+        }
+        if(i + 1 < uStr.length() && i > separator.length() && uStr[i + 1] == U')' && flags & SPACES_PARENTHESES_INSIDE &&
+           uStr.find(std::u32string(separator.begin(), separator.end()), i-separator.length()+1) != i - separator.length()+1)
+        {
+            uStr.insert(i+1, std::u32string(separator.begin(),separator.end()));
+            input.insert(i+1, separator);
+            i+=separator.length();
+        }
+        if((i + 2 < uStr.length() && uStr[i + 1] == U')' && flags & SPACES_PARENTHESES_OUTSIDE &&
+            uStr.find(std::u32string(separator.begin(), separator.end()), i+2) != i + 2))
+        {
+            uStr.insert(i+2, std::u32string(separator.begin(),separator.end()));
+            input.insert(i+2, separator);
+            i+=separator.length()-1;
+        }
+    }
+}
+
+void addSeparatorsAfterFunctions(std::string &input, const lessetB::CustomSymbols &customSymbols, std::string separator)
 {
     std::u32string uStr(input.begin(),input.end());
     for(size_t i{}; i<uStr.length(); i++)
@@ -3109,16 +3878,16 @@ void addSeparatorsAfterFunctions(std::string &input, const Instance &instance, s
             candidate = input.substr(i,j);
             // std::cout<<candidate<<'\n';
             if((lessetB::globals::multiArgFunctions.find(candidate)!=lessetB::globals::multiArgFunctions.end() && input.length()>i+candidate.length() && input[i+candidate.length()]=='(') ||
-               instance.customSymbols.m_functions.find(candidate)!=instance.customSymbols.m_functions.end() ||
-               instance.customSymbols.m_variables.find(candidate)!=instance.customSymbols.m_variables.end())
+               customSymbols.m_functions.find(candidate)!=customSymbols.m_functions.end() ||
+               customSymbols.m_variables.find(candidate)!=customSymbols.m_variables.end())
             {
                 i+=candidate.length();
                 break;
             }
-            if(lessetB::globals::symbols.find(candidate)!=lessetB::globals::symbols.end() || instance.customSymbols.m_operations.find(candidate)!=instance.customSymbols.m_operations.end())
+            if(lessetB::globals::symbols.find(candidate)!=lessetB::globals::symbols.end() || customSymbols.m_operations.find(candidate)!=customSymbols.m_operations.end())
             {
                 using enum lessetB::operatorAttributes;
-                if((instance.customSymbols.m_operations.find(candidate)!=instance.customSymbols.m_operations.end() && instance.customSymbols.m_operations.at(candidate).m_info==(U_PREFIX|R_ASSOCIATIVE) && instance.customSymbols.m_operations.at(candidate).m_precedence==lessetB::pass::FUNCTIONS) ||
+                if((customSymbols.m_operations.find(candidate)!=customSymbols.m_operations.end() && customSymbols.m_operations.at(candidate).m_info==(U_PREFIX|R_ASSOCIATIVE) && customSymbols.m_operations.at(candidate).m_precedence==lessetB::pass::FUNCTIONS) ||
                    (lessetB::globals::symbols.find(candidate)!=lessetB::globals::symbols.end() && lessetB::globals::symbols.at(candidate)==lessetB::tokenType::FUNCTION))
                 {
                     i+=candidate.length();
@@ -3136,114 +3905,18 @@ void addSeparatorsAfterFunctions(std::string &input, const Instance &instance, s
     }
     input.assign(uStr.begin(),uStr.end());
 }
-bool isCurrentPlotHidden()
-{
-    ImPlotContext &imPlotContext = *GImPlot;
-    if(imPlotContext.CurrentItem)
-    {
-        return !imPlotContext.CurrentItem->Show;
-    }
-    else return false;
-}
-
-bool isPreviousPlotHidden()
-{
-    ImPlotContext &imPlotContext = *GImPlot;
-    if(imPlotContext.PreviousItem)
-    {
-        return !imPlotContext.PreviousItem->Show;
-    }
-    else return false;
-}
-
-void displayAxisUI()
-{
-    const float axisVals[]{0};
-    ImPlotSpec axisSpec{};
-    axisSpec.LineColor=ImVec4(1,1,1,.4);
-    axisSpec.Flags|=ImPlotItemFlags_NoLegend|ImPlotItemFlags_NoFit;
-
-    ImPlot::PlotInfLines("##1",axisVals,1,axisSpec);
-
-    axisSpec.Flags|=ImPlotInfLinesFlags_Horizontal;
-    ImPlot::PlotInfLines("##2",axisVals,1,axisSpec);
-}
-
-void displayGridUI(const ImPlotRect &limits)
-{
-    return;
-    // Wip
-    assert(false && "Don't call me!");
-    constexpr size_t targetLines=24;
-    double rangeX = (limits.X.Max-limits.X.Min);
-    double segmentWidthX=lessetB::round(rangeX/targetLines,static_cast<size_t>(rangeX/10));
-    double gridVals[targetLines]{};
-
-    double location{limits.X.Min};
+// bool isCurrentPlotHidden()
+// {
+//     ImPlotContext &imPlotContext = *GImPlot;
+//     if(imPlotContext.CurrentItem)
+//     {
+//         return !imPlotContext.CurrentItem->Show;
+//     }
+//     else return false;
+// }
 
 
-    for(size_t i{0};i<targetLines; i++)
-    {
-        gridVals[i]=location;
-        location+=segmentWidthX;
-    }
-    ImPlotSpec axisSpec{};
-    axisSpec.LineColor=ImVec4(1,1,1,.2);
-    axisSpec.LineWeight=.3;
-    axisSpec.Flags|=ImPlotItemFlags_NoLegend|ImPlotItemFlags_NoFit;
 
-    ImPlot::PlotInfLines("##1",gridVals,targetLines,axisSpec);
-
-    axisSpec.Flags|=ImPlotInfLinesFlags_Horizontal;
-
-    double rangeY = (limits.Y.Max-limits.Y.Min);
-    double segmentWidthY=lessetB::round(rangeY/targetLines/((limits.Y.Max-limits.Y.Min)/(limits.X.Max-limits.X.Min)),static_cast<size_t>(rangeY));
-
-    location=limits.Y.Min;
-
-
-    for(size_t i{0};i<targetLines; i++)
-    {
-        gridVals[i]=location;
-        location+=segmentWidthY;
-    }
-
-
-    ImPlot::PlotInfLines("##2",gridVals,targetLines,axisSpec);
-}
-
-void displayLimitsUI(const ImPlotRect& limits, lessetB::Options &options)
-{
-    ImPlotSpec textSpec{};
-    textSpec.Flags|=ImPlotItemFlags_NoFit;
-    std::string asStr;
-    // This is ass.
-
-    if(abs(limits.X.Max)<1e5)
-        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.X.Max), options,true,true);
-    else
-        asStr=lessetB::formatNumber(std::format("{: .5}",limits.X.Max), options,true,true);
-
-    ImPlot::PlotText(asStr.c_str(),limits.X.Max,limits.Y.Min+abs(limits.Y.Max-limits.Y.Min)/2,ImVec2((-ImGui::CalcTextSize(asStr.c_str()).x/2-5)*(-1+!(ImPlot::GetCurrentPlot()->Axes[0].Flags&ImPlotAxisFlags_Invert)*2),0),textSpec);
-
-    if(abs(limits.X.Min)<1e5)
-        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.X.Min), options,true,true);
-    else
-        asStr=lessetB::formatNumber(std::format("{: .5}",limits.X.Min), options,true,true);
-    ImPlot::PlotText(asStr.c_str(),limits.X.Min,limits.Y.Min+abs(limits.Y.Max-limits.Y.Min)/2,ImVec2((ImGui::CalcTextSize(asStr.c_str()).x/2+5)*(-1+!(ImPlot::GetCurrentPlot()->Axes[0].Flags&ImPlotAxisFlags_Invert)*2),0),textSpec);
-
-    if(abs(limits.Y.Min)<1e5)
-        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.Y.Min), options,true,true);
-    else
-        asStr=lessetB::formatNumber(std::format("{: .5}",limits.Y.Min), options,true,true);
-    ImPlot::PlotText(asStr.c_str(),limits.X.Min+abs(limits.X.Max-limits.X.Min)/2,limits.Y.Min,ImVec2(0,-15*(-1+!(ImPlot::GetCurrentPlot()->Axes[3].Flags&ImPlotAxisFlags_Invert)*2)),textSpec);
-
-    if(abs(limits.Y.Max)<1e5)
-        asStr=lessetB::formatNumber(std::format("{: .2f}",limits.Y.Max), options,true,true);
-    else
-        asStr=lessetB::formatNumber(std::format("{: .5}",limits.Y.Max), options,true,true);
-    ImPlot::PlotText(asStr.c_str(),limits.X.Min+abs(limits.X.Max-limits.X.Min)/2,limits.Y.Max,ImVec2(0,15*(-1+!(ImPlot::GetCurrentPlot()->Axes[3].Flags&ImPlotAxisFlags_Invert)*2)),textSpec);
-}
 
 bool ImVec4Equal(const ImVec4 &a, const ImVec4 &b, bool cmpAlpha)
 {
@@ -3274,12 +3947,18 @@ void replaceWithUnicode(std::string &input,
             {
                 if(j>input.length()-1) j=input.length()-i;
                 candidate=input.substr(i,j);
-                if(symbols.find(candidate)!=symbols.end() ||
-                   customSymbols.m_variables.find(candidate)!=customSymbols.m_variables.end() ||
-                   customSymbols.m_operations.find(candidate)!=customSymbols.m_operations.end() ||
-                   multiArgFunctions.find(candidate)!=multiArgFunctions.end())
+                if(customSymbols.m_functions.contains(candidate) && j+i<input.length() && input[j+i]=='(')
                 {
-                    if(multiArgFunctions.find(candidate)!=multiArgFunctions.end())
+                    i+=candidate.length();
+                    continue;
+                }
+                if(symbols.contains(candidate) ||
+                   customSymbols.m_variables.contains(candidate) ||
+                   customSymbols.m_lists.contains(candidate) ||
+                   customSymbols.m_operations.contains(candidate) ||
+                   multiArgFunctions.contains(candidate))
+                {
+                    if(multiArgFunctions.contains(candidate))
                     {
                         if((i+candidate.length()+1<input.length() && input.at(i+candidate.length()+1)=='('))
                         {
@@ -3288,20 +3967,20 @@ void replaceWithUnicode(std::string &input,
                         }
                         else if((i+candidate.length()+1>=input.length())) break;
                     }
-                    if(lessetB::globals::asciiToUnicode.find(candidate) == lessetB::globals::asciiToUnicode.end())
+                    if(!lessetB::globals::asciiToUnicode.contains(candidate))
                         i+=candidate.length()-1;
                     break;
                 }
             }
         }
-        if(lessetB::globals::asciiToUnicode.find(candidate) != lessetB::globals::asciiToUnicode.end())
+        if(lessetB::globals::asciiToUnicode.contains(candidate))
             input.replace(i,candidate.length(),lessetB::globals::asciiToUnicode.at(candidate));
     }
 }
 
 bool isPartOfHexValue(const std::string &str)
 {
-    return std::all_of(str.begin(),str.end(),[](char c){return c>='0' && c<='F' && !(c>'9' && c<'A');});
+    return std::ranges::all_of(str,[](char c){return c>='0' && c<='F' && !(c>'9' && c<'A');});
 }
 
 bool convertHexToByte(const std::string &str, char8_t &byte)
@@ -3323,12 +4002,24 @@ ImVec4 ImVec4ScalarDiv(ImVec4 vec, T num)
     return ImVec4(vec.x/num,vec.y/num,vec.z/num,vec.w/num);
 }
 
+ImVec4 ImVec4Mul(ImVec4 v1, ImVec4 v2)
+{
+    return {v1.x*v2.x,v1.y*v2.y,v1.z*v2.z,v1.w*v2.w};
+}
+
 
 template<typename T>
 requires std::is_arithmetic_v<T>
 ImVec4 ImVec4ScalarMul(ImVec4 vec, T num)
 {
     return ImVec4(vec.x*num,vec.y*num,vec.z*num,vec.w*num);
+}
+
+template<typename T>
+requires std::is_arithmetic_v<T>
+ImVec4 ImVec4ScalarMulExcludeW(ImVec4 vec, T num)
+{
+    return ImVec4(vec.x*num,vec.y*num,vec.z*num,vec.w);
 }
 
 template <typename T>
@@ -3343,7 +4034,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                   size_t &currInst,const std::string &filePath, bool restricted, bool writeOutput)
 {
     size_t colorsOffset=graphEquations.size();
-    std::string nothing;
+    std::map<std::string,std::string> nothing;
     size_t iterations{};
     std::ifstream calculationsFile;
     calculationsFile.open(filePath);
@@ -3378,11 +4069,11 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                     continue;
                 }
                 std::string eq = currLine.substr(currLine.find('=') + 1);
-                if(instances[currInst].customSymbols.m_operations.find(name)!=instances[currInst].customSymbols.m_operations.end())
+                if(instances[currInst].customSymbols.m_operations.contains(name) || instances[currInst].customSymbols.m_lists.contains(name))
                 {
-                    instances[currInst].lastScriptOutput += "Failed assignment " + currLine + ", variables and operators may not share names.\n";
+                    instances[currInst].lastScriptOutput += "Failed assignment " + currLine + ", variables, lists and operators may not share names.\n";
                 }
-                else if(addVariable(std::pair<std::string, std::string>(name, eq), instances[currInst]))
+                else if(addVariable(std::pair<std::string, std::string>(name, eq), instances[currInst])!=symbolCreationError::OKAY)
                 {
                     if(writeOutput)
                         instances[currInst].lastScriptOutput += "Failed assignment " + currLine + '\n';
@@ -3392,7 +4083,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                         "Assigned " + name + " value " + instances[currInst].customSymbols.m_variables.at(name) + '\n';
                 continue;
             }
-            if(currLine.find("endIF") == 0  && !restricted)
+            if(currLine.starts_with("endIF")  && !restricted)
             {
                 skip = false;
                 if(writeOutput)
@@ -3400,7 +4091,95 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 continue;
             }
 
-            if(currLine.find("graph") == 0 && (!skip || conditionTrue == true))
+            if(currLine.starts_with("undef") && !restricted && (!skip || conditionTrue == true))
+            {
+                std::string name = currLine.substr(5);
+                auto &cs = instances[currInst].customSymbols;
+                bool nothingErased{true};
+                if(cs.m_functions.contains(name))
+                {
+                    cs.m_functions.erase(name);
+                    nothingErased=false;
+                    if(writeOutput) instances[currInst].lastScriptOutput += "Removed function " + name +"()\n";
+                }
+                if(cs.m_variables.contains(name))
+                {
+                    cs.m_variables.erase(name);
+                    nothingErased=false;
+                    if(writeOutput) instances[currInst].lastScriptOutput += "Removed variable " + name +'\n';
+                }
+                if(cs.m_lists.contains(name))
+                {
+                    cs.m_lists.erase(name);
+                    nothingErased=false;
+                    if(writeOutput) instances[currInst].lastScriptOutput += "Removed list " + name +'\n';
+                }
+                if(cs.m_operations.contains(name))
+                {
+                    cs.m_operations.erase(name);
+                    nothingErased=false;
+                    if(writeOutput) instances[currInst].lastScriptOutput += "Removed operator " + name +'\n';
+                }
+                if(nothingErased && writeOutput)
+                {
+                    instances[currInst].lastScriptOutput += name + " does not correspond to a custom symbol";
+                }
+                continue;
+            }
+
+            if(currLine.starts_with("list") && currLine.contains('=') && !restricted && (!skip || conditionTrue == true))
+            {
+                std::string name = currLine.substr(4, currLine.find('=') - 4);
+                if(name.length() > MAX_KEYWORD_LENGTH)
+                {
+                    if(writeOutput)
+                        instances[currInst].lastScriptOutput += "Names cannot be longer than 33 characters.";
+                    continue;
+                }
+                std::string eq = currLine.substr(currLine.find('=') + 1);
+                if(instances[currInst].customSymbols.m_operations.contains(name) || instances[currInst].customSymbols.m_variables.contains(name))
+                {
+                    instances[currInst].lastScriptOutput += "Failed assignment " + currLine + ", variables, lists and operators may not share names.\n";
+                }
+                else
+                {
+                    auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(lessetB::getTokens(eq), NAN);
+                    if(std::holds_alternative<lessetB::List>(res))
+                    {
+                        if(instances[currInst].customSymbols.m_lists.contains(name))
+                        {
+                            instances[currInst].customSymbols.m_lists.at(name)=std::get<lessetB::List>(res);
+                        }
+                        else  instances[currInst].customSymbols.m_lists.emplace(name,std::get<lessetB::List>(res));
+
+                        if(writeOutput)
+                        instances[currInst].lastScriptOutput += "Assigned " + name + " value " + eq + '\n';
+                    }
+                    else if(std::holds_alternative<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res))
+                    {
+                        if(instances[currInst].customSymbols.m_lists.contains(name))
+                        {
+                            instances[currInst].customSymbols.m_lists.at(name)=lessetB::List(std::vector<std::string>{std::get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res).str()});
+                        }
+                        else  instances[currInst].customSymbols.m_lists.emplace(name, lessetB::List(std::vector<std::string>{std::get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res).str()}));
+                        if(writeOutput)
+                        instances[currInst].lastScriptOutput += "Assigned " + name + " value " + eq + '\n';
+
+                    }
+                    else if(writeOutput)
+                        instances[currInst].lastScriptOutput += "Failed assignment " + currLine + '\n';
+                }
+                continue;
+            }
+            if(currLine.starts_with("endIF")  && !restricted)
+            {
+                skip = false;
+                if(writeOutput)
+                    instances[currInst].lastScriptOutput += "endIF\n";
+                continue;
+            }
+
+            if(currLine.starts_with("graph") && (!skip || conditionTrue))
             {
                 for(auto var : instances[currInst].customSymbols.m_variables)
                 {
@@ -3439,18 +4218,18 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 continue;
             }
 
-            if(currLine.find("color") == 0 && (!skip || conditionTrue))
+            if(currLine.starts_with("color") && (!skip || conditionTrue))
             {
-                if(currLine.contains("=") && currLine.contains("#") && currLine.find("#")>currLine.find("="))
+                if(currLine.contains('=') && currLine.contains('#') && currLine.find('#')>currLine.find('='))
                 {
-                    std::string indexStr = currLine.substr(5,currLine.find("=")-5);
+                    std::string indexStr = currLine.substr(5,currLine.find('=')-5);
                     try
                     {
                         int index = std::stoi(indexStr)+colorsOffset;
                         if(index<graphEquations.size())
                         {
                             ImVec4 newCol{};
-                            std::string hexCodeStr=currLine.substr(currLine.find("#")+1);
+                            std::string hexCodeStr=currLine.substr(currLine.find('#')+1);
                             for(size_t i{}; i<=6; i+=2)
                             {
                                 std::string val;
@@ -3476,7 +4255,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
 
                             }
                             graphEquations.at(index).col=ImVec4ScalarDiv(newCol,255.f);
-                            if(writeOutput) instances[currInst].lastScriptOutput +="\n";
+                            if(writeOutput) instances[currInst].lastScriptOutput +='\n';
 
                         }
 
@@ -3488,7 +4267,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 }
                 continue;
             }
-            if(currLine.find("op") == 0 && (!skip || conditionTrue))
+            if(currLine.starts_with("op") && (!skip || conditionTrue))
             {
                 std::string opSig = currLine.substr(2, currLine.find('=') - 2);
                 bool hasLparen{};
@@ -3581,22 +4360,24 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                     continue;
                 }
                 {
+                    // 1 and 3 are right-associative
+                    // 0 or 1 are prefix, 2 or 3 are postfix
                     if((attributesStr[1]-'0')%2==1)
                     {
                         attributes=attributes|lessetB::operatorAttributes::R_ASSOCIATIVE;
                     }
                     if(attributesStr[1]-'0'>1)
                     {
-                        if(!argNames.contains(',')) attributes=attributes|lessetB::operatorAttributes::U_POSTFIX;
+                        if(!(argNames.find(',')<argNames.find('['))) attributes=attributes|lessetB::operatorAttributes::U_POSTFIX;
 
                     }
-                    else if(!argNames.contains(',')) attributes=attributes|lessetB::operatorAttributes::U_PREFIX;
+                    else if(!(argNames.find(',')<argNames.find('['))) attributes=attributes|lessetB::operatorAttributes::U_PREFIX;
                     std::string precedenceStr=attributesStr.substr(attributesStr.find(',')+1);
 
                     std::from_chars(precedenceStr.data(), precedenceStr.data() + precedenceStr.length(), precedence);
                     if(precedence+3>lessetB::pass::CS18)
                     {
-                        if(writeOutput) instances[currInst].lastScriptOutput += "Operator definition failed, bad precedence (0-34).\n";
+                        if(writeOutput) instances[currInst].lastScriptOutput += "Operator definition failed, bad precedence (0-35).\n";
                         continue;
                     }
                     precedence+=3;
@@ -3623,7 +4404,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 continue;
 
             }
-            if(currLine.find("fn") == 0 && (!skip || conditionTrue))
+            if(currLine.starts_with("fn") && (!skip || conditionTrue))
             {
                 std::string fnSig = currLine.substr(2, currLine.find('=') - 2);
                 bool hasLparen{};
@@ -3686,11 +4467,11 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 }
                 if(failed) continue;
 
-                if(lessetB::globals::multiArgFunctions.find(fnName) == lessetB::globals::multiArgFunctions.end() &&
-                   (lessetB::globals::symbols.find(fnName) == lessetB::globals::symbols.end() ||
+                if(!lessetB::globals::multiArgFunctions.contains(fnName) &&
+                   (!lessetB::globals::symbols.contains(fnName) ||
                     lessetB::globals::symbols.find(fnName)->second != lessetB::tokenType::FUNCTION))
                 {
-                    if(instances[currInst].customSymbols.m_functions.find(fnName) != instances[currInst].customSymbols.m_functions.end())
+                    if(instances[currInst].customSymbols.m_functions.contains(fnName))
                     {
                         if(instances[currInst].customSymbols.m_functions.find(fnName)->second.definition != definition)
                             instances[currInst].customSymbols.m_functions.at(fnName) = fn;
@@ -3707,7 +4488,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 }
             }
 
-            if(currLine.find("IF") == 0  && !restricted)
+            if(currLine.starts_with("IF")  && !restricted)
             {
                 std::string subEquation = currLine.substr(2);
                 if(subEquation != "")
@@ -3721,8 +4502,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                     }
                     lessetB::Options ifOptions = options;
                     ifOptions.prettyPrinting = false;
-                    evaluateEquation(ifOptions, true, false, subEquation, nothing, conditionValue, instances[currInst].customSymbols.m_variables,
-                                     instances[currInst].customSymbols.m_functions, instances[currInst].customSymbols.m_operations);
+                    evaluateEquation(ifOptions, true, false, subEquation, nothing, conditionValue, instances[currInst].customSymbols);
 
                     if(lessetB::isRealNumber(conditionValue) &&
                        static_cast<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(conditionValue).real() >= 1)
@@ -3736,12 +4516,12 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                     continue;
                 }
             }
-            if(currLine.find("endIF") == 0 && conditionTrue && !restricted)
+            if(currLine.starts_with("endIF") && conditionTrue && !restricted)
             {
                 conditionTrue = false;
             }
 
-            if(currLine.find("jump") == 0 && (!skip || conditionTrue) && !restricted)
+            if(currLine.starts_with("jump") && (!skip || conditionTrue) && !restricted)
             {
                 std::string jumpEquation = currLine.substr(4);
                 if(jumpEquation != "")
@@ -3757,8 +4537,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
 
                     lessetB::Options jumpOptions = options;
                     jumpOptions.prettyPrinting = false;
-                    evaluateEquation(jumpOptions, true, false, jumpEquation, nothing, jumpValue, instances[currInst].customSymbols.m_variables,
-                                     instances[currInst].customSymbols.m_functions, instances[currInst].customSymbols.m_operations); // Lines with # are comments
+                    evaluateEquation(jumpOptions, true, false, jumpEquation, nothing, jumpValue, instances[currInst].customSymbols); // Lines with # are comments
 
                     std::from_chars(jumpValue.data(), jumpValue.data() + jumpValue.length(), jumpDestination);
 
@@ -3782,8 +4561,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
             if(!skip || conditionTrue && !restricted && writeOutput) // Calculating kinda useless if the output is discarded anyway
             {
                 if(writeOutput)
-                    evaluateEquation(options, true, true, currLine, nothing, instances[currInst].lastScriptOutput,
-                                     instances[currInst].customSymbols.m_variables, instances[currInst].customSymbols.m_functions,instances[currInst].customSymbols.m_operations); // Lines with # are comments
+                    evaluateEquation(options, true, true, currLine, nothing, instances[currInst].lastScriptOutput,instances[currInst].customSymbols); // Lines with # are comments
             }
             if(calculationsFile.peek() == '\n')
                 while(calculationsFile.peek() == '\n') calculationsFile.seekg(static_cast<size_t>(calculationsFile.tellg()) + 1);
@@ -3794,12 +4572,12 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
 }
 
 
-void displayHistory(std::string &resultHistory, lessetB::Options &options)
+void displayHistory(std::map<std::string, std::string> &resultHistory, lessetB::Options &options)
 {
 
     size_t width = calcMaxLineButtonWidth(resultHistory);
 
-    if(resultHistory != "")
+    if(!resultHistory.empty())
     {
         if(ImGui::Button("Clear", ImVec2(width, ROW_HEIGHT)))
         {
@@ -3819,7 +4597,7 @@ void displayHistory(std::string &resultHistory, lessetB::Options &options)
     ImGui::EndMenu();
 }
 
-void displayOperatorsHelpMenu(std::string &equation, std::unordered_map<std::string, lessetB::Operation>& operationContainer)
+void displayOperatorsHelpMenu(std::string &equation,const std::unordered_map<std::string, lessetB::Operation>& operationContainer)
 {
     if(ImGui::MenuItem("+")) equation.append("+");
     ImGui::SetItemTooltip("Adds left and right or does nothing (unary plus). Is a tooltip really needed for this..?");
@@ -3860,6 +4638,9 @@ void displayOperatorsHelpMenu(std::string &equation, std::unordered_map<std::str
     if(ImGui::MenuItem("(expr)")) equation.append("()");
     ImGui::SetItemTooltip("Parentheses.");
 
+    if(ImGui::MenuItem("[expr]")) equation.append("[]");
+    ImGui::SetItemTooltip("List indexing. (Indices begin at %d)",lessetB::globals::oneIndexing);
+
     if(operationContainer.size()>0) ImGui::Separator();
     for(auto op :operationContainer)
     {
@@ -3898,32 +4679,31 @@ void displayOperatorsHelpMenu(std::string &equation, std::unordered_map<std::str
 }
 
 
-void displayCustomFunctionsHelpMenu(std::string &equation, std::vector<Instance> &instances, size_t &currInst)
+void displayCustomFunctionsHelpMenu(std::string &equation, std::vector<Instance> &instances, size_t &currInst, const formatterFlags flags)
 {
     {
         if(instances[currInst].customSymbols.m_functions.size() == 0) ImGui::Text("You can make custom functions in the Graph menu.");
         size_t i{};
-        for(auto fn : instances[currInst].customSymbols.m_functions)
+        for(const auto& fn : instances[currInst].customSymbols.m_functions)
         {
             std::string argNames;
             for(size_t j{}; j < instances[currInst].customSymbols.m_functions.at(fn.first).argNames.size(); j++)
             {
                 std::string argName = instances[currInst].customSymbols.m_functions.at(fn.first).argNames.at(j);
                 argNames += argName;
-                if(j < instances[currInst].customSymbols.m_functions.at(fn.first).argNames.size() - 1) argNames += ",";
+                if(j < instances[currInst].customSymbols.m_functions.at(fn.first).argNames.size() - 1) argNames += ',';
             }
             if(ImGui::MenuItem(std::string(fn.first + "(" + argNames + ")##" + std::to_string(i)).c_str()))
             {
                 equation.append(fn.second.definition);
             }
-            ImGui::SetItemTooltip("%s", fn.second.definition.c_str());
+            ImGui::SetItemTooltip("%s", !g_formatInput ? fn.second.definition.c_str() : formatInput(fn.second.definition,flags,instances[currInst].customSymbols).c_str());
             i++;
         }
         ImGui::EndMenu();
     }
 }
 
-#include "help_menus.hpp"
 
 void toCopyButtonEachLine(std::string &str)
 {
@@ -3956,6 +4736,20 @@ void toCopyButtonEachLine(std::string &resultHistory, size_t width)
     }
 }
 
+void toCopyButtonEachLine(std::map<std::string, std::string> &resultHistory, size_t width)
+{
+    std::string line;
+    for(const auto &item : resultHistory)
+    {
+        line = item.first + " = " + item.second;
+        if(ImGui::Button(line.c_str(), ImVec2(width, ROW_HEIGHT)))
+        {
+            ImGui::SetClipboardText(line.c_str());
+        }
+        ImGui::SetItemTooltip("Click to copy.");
+    }
+}
+
 [[nodiscard]] size_t calcMaxLineButtonWidth(const std::string &str)
 {
     std::string line;
@@ -3965,6 +4759,18 @@ void toCopyButtonEachLine(std::string &resultHistory, size_t width)
     {
         line=str.substr(i, str.find('\n', i) - i);
         width = fmax(width, ImGui::CalcTextSize(line.c_str()).x + 20);
+    }
+    return width;
+}
+
+[[nodiscard]] size_t calcMaxLineButtonWidth(const std::map<std::string,std::string> &map)
+{
+    std::string line;
+
+    size_t width{};
+    for(const auto &item : map)
+    {
+        width = fmax(width, ImGui::CalcTextSize(std::string(item.first + " = " + item.second).c_str()).x+20);
     }
     return width;
 }
@@ -4019,18 +4825,21 @@ std::string getPriorityName(const lessetB::pass priority)
 
 }
 
-void resetGraphingData(std::vector<GraphEquation> &graphEquations, std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints)
+void resetGraphingData(std::vector<GraphEquation> &graphEquations, std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints)
 {
     graphEquations.clear();
     graphsPoints.first.clear();
-    graphsPoints.second.clear();
+    graphsPoints.second.first.clear();
+    graphsPoints.second.second.clear();
 
     graphEquations.shrink_to_fit();
     graphsPoints.first.shrink_to_fit();
-    graphsPoints.second.shrink_to_fit();
+    graphsPoints.second.second.shrink_to_fit();
+    graphsPoints.second.first.shrink_to_fit();
 
     lessetB::globals::points.first.clear();
-    lessetB::globals::points.second.clear();
+    lessetB::globals::points.second.second.clear();
+    lessetB::globals::points.second.first.clear();
     lessetB::globals::tokenMemory.clear();
 }
 
@@ -4043,18 +4852,19 @@ void resetGraphingData(std::vector<GraphEquation> &graphEquations, std::pair<std
 
 
 
-void addEquation(std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex, std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>> &graphsPoints)
+void addEquation(std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex, std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints)
 {
     graphEquations.emplace_back();
     recalculateGraphIndex = graphEquations.size() - 1;
-    graphsPoints.first.emplace_back(std::vector<double>());
-    graphsPoints.second.emplace_back(std::vector<double>());
+    graphsPoints.first.emplace_back();
+    graphsPoints.second.second.emplace_back();
+    graphsPoints.second.first.emplace_back();
 }
 
 inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool &gayMode, bool &showGayMode, float &gayModeSpeed, float &hueModifier,
                float &saturationModifier)
 {
-    ImGui::Text("Save and Load styles in ini format.");
+    // ImGui::Text("Save and Load styles in ini format.");
     if(!showGayMode) ImGui::SetNextItemWidth(300);
     if(ImGui::SliderFloat("##", &hueModifier, 0, 1, "Hue: %.3f", ImGuiSliderFlags_NoInput))
     {
@@ -4138,7 +4948,7 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
     {
         if(lessetB::globals::separator.at(0) == '.' && !lessetB::globals::useDecimalComma) lessetB::globals::separator.at(0) = ',';
         else if(lessetB::globals::separator.at(0) == ',' && lessetB::globals::useDecimalComma) lessetB::globals::separator.at(0) = '\'';
-        writeSave(options);
+        writeSave(options,g_formatterFlags);
     }
     ImGui::SetItemTooltip("Use comma for decimal places and semicolon for function argument separation. (Except in signatures)");
 
@@ -4146,7 +4956,7 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
 }
 
 void graphsMenuTopBarUI(bool &showGraphingMenuHint, std::vector<GraphEquation> &graphEquations, size_t &recalculateGraphIndex,
-               std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints, lessetB::Options &options,
+               std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, lessetB::Options &options,
                std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst)
 {
     showGraphingMenuHint = false;
@@ -4198,8 +5008,9 @@ void graphsMenuTopBarUI(bool &showGraphingMenuHint, std::vector<GraphEquation> &
         graphEquations.at(0).col = ImGui::GetStyle().Colors[ImGuiCol_Button];
         graphEquations.at(0).col.w += 0.4;
         recalculateGraphIndex = graphEquations.size() - 1;
-        graphsPoints.first.emplace_back(std::vector<double>());
-        graphsPoints.second.emplace_back(std::vector<double>());
+        graphsPoints.first.emplace_back();
+        graphsPoints.second.first.emplace_back();
+        graphsPoints.second.second.emplace_back();
     }
     if(graphEquations.size() > 0)
     {
@@ -4210,14 +5021,14 @@ void graphsMenuTopBarUI(bool &showGraphingMenuHint, std::vector<GraphEquation> &
     }
 }
 #ifdef LESSET_INCLUDE_DEBUG
-void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance> &instances, size_t &currInst, const std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>> &graphsPoints, size_t activeEquationsSize)
+void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance> &instances, size_t &currInst, const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, size_t activeEquationsSize)
 {
     const auto &io = ImGui::GetIO();
-    ImGui::SliderInt("Graphing Precision##",&g_maxIndividualGraphPointsMultiplier,1,10);
-    if(g_maxIndividualGraphPointsMultiplier<1) g_maxIndividualGraphPointsMultiplier=1;
+    ImGui::SliderInt("Graphing Precision##",&g_graphResolution,1,10);
+    if(g_graphResolution<1) g_graphResolution=1;
     ImGui::Checkbox("Console Output", &lessetB::globals::debugCout);
     ImGui::Text("fps   : %d",static_cast<int>(1.0/io.DeltaTime));
-    ImGui::Text("fpsavg: %d",static_cast<int>(io.Framerate+.5));
+    ImGui::Text("fpsavg: %lu",lround(io.Framerate));
     size_t i{};
     for(auto &eq : graphEquations)
     {
@@ -4244,8 +5055,30 @@ void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance>
                                     (containsX(eq.eq, instances[currInst].customSymbols) ? std::string("true") : std::string("false")))
                             .c_str());
 
-            ImGui::Text("Points x: %zu",graphsPoints.first.at(i).size());
-            ImGui::Text("Points y: %zu",graphsPoints.second.at(i).size());
+            if(ImGui::BeginMenu(std::format("Points x: {}",graphsPoints.first.at(i).size()).c_str()))
+            {
+                for(size_t j{}; j<graphsPoints.first.at(i).size(); j++)
+                {
+                    ImGui::Text("%s", std::format("{}: {}", j, graphsPoints.first.at(i).at(j)).c_str());
+                }
+                ImGui::EndMenu();
+            }
+            if(ImGui::BeginMenu(std::format("Points y: {}",graphsPoints.second.first.at(i).size()).c_str()))
+            {
+                for(size_t j{}; j<graphsPoints.second.first.at(i).size(); j++)
+                {
+                    ImGui::Text("%s", std::format("{}: {}", j, graphsPoints.second.first.at(i).at(j)).c_str());
+                }
+                ImGui::EndMenu();
+            }
+            if(ImGui::BeginMenu(std::format("Points z: {}",graphsPoints.second.second.at(i).size()).c_str()))
+            {
+                for(size_t j{}; j<graphsPoints.second.second.at(i).size(); j++)
+                {
+                    ImGui::Text("%s", std::format("{}: {}", j, graphsPoints.second.second.at(i).at(j)).c_str());
+                }
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
         i++;
@@ -4256,11 +5089,12 @@ void debugMenu(std::vector<GraphEquation> &graphEquations, std::vector<Instance>
 }
 #endif
 
-void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst)
+void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst, float dt)
 {
-    for(auto var : instances[currInst].customSymbols.m_variables)
+    dt*=60;
+    for(const auto& var : instances[currInst].customSymbols.m_variables)
     {
-        if(instances[currInst].sliders.find(var.first) == instances[currInst].sliders.end()) break;
+        if(!instances[currInst].sliders.contains(var.first)) break;
         if(instances[currInst].sliders.at(var.first).animate)
         {
             auto &sliders = instances[currInst].sliders;
@@ -4277,12 +5111,12 @@ void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, boo
             }
 
             if(sliders.at(var.first).animMode != sliderAnimMode::TO_FRO_SMOOTH)
-                sliders.at(var.first).nums[0] += (sliders.at(var.first).nums[2] - sliders.at(var.first).nums[1]) /
-                                                 ((-1 + 2 * !sliders.at(var.first).movementDirection) * 500 * (1 / sliders.at(var.first).nums[3]));
+                sliders.at(var.first).nums[0] += ((sliders.at(var.first).nums[2] - sliders.at(var.first).nums[1]) /
+                                                 ((-1 + 2 * !sliders.at(var.first).movementDirection) * 500 * (1 / sliders.at(var.first).nums[3])))*dt;
             // dir*0.01+ (( dir*0.99 sin( π*normalize( sliderVal, max, min)))^2)^0.6 * ( (max-min)/(dir*200*(1/spd)) )
             // (Small constant speed + sine-wave thingy)*total_distance (distance being max-min)
             else
-                sliders.at(var.first).nums[0] += pow(pow((-1 + 2 * !sliders.at(var.first).movementDirection) * 0.01 +
+                sliders.at(var.first).nums[0] += (pow(pow((-1 + 2 * !sliders.at(var.first).movementDirection) * 0.01 +
                                                              (-1 + 2 * !sliders.at(var.first).movementDirection) * 0.99 *
                                                                  sin(boost::math::constants::pi<double>() *
                                                                      lessetB::normalize(sliders.at(var.first).nums[0], sliders.at(var.first).nums[2],
@@ -4290,7 +5124,7 @@ void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, boo
                                                          2),
                                                      .6) *
                                                  ((sliders.at(var.first).nums[2] - sliders.at(var.first).nums[1]) /
-                                                  ((-1 + 2 * !sliders.at(var.first).movementDirection) * 200 * (1 / sliders.at(var.first).nums[3])));
+                                                  ((-1 + 2 * !sliders.at(var.first).movementDirection) * 200 * (1 / sliders.at(var.first).nums[3]))))*dt;
             timeStationary = 0;
             lessetB::globals::tokenMemory.clear();
             if(sliders.at(var.first).nums[0] != sliders.at(var.first).nums[0])
@@ -4386,11 +5220,11 @@ void updateSliders(size_t &timeStationary, std::vector<Instance> &instances, boo
     }
 }
 
-bool hasNAN(const std::pair<std::vector<std::vector<double>>, const std::vector<std::vector<double>>> &graphsPoints, const size_t j, const size_t increment, const size_t i)
+bool hasNAN(const std::pair<std::vector<std::vector<double>>,std::pair<std::vector<std::vector<double>>,std::vector<std::vector<double>>>> &graphsPoints, const size_t j, const size_t increment, const size_t i)
 {
     for(size_t k{i}; k < i + increment; k++)
     {
-        if(graphsPoints.second.at(j).at(k) != graphsPoints.second.at(j).at(k))
+        if(graphsPoints.second.first.at(j).at(k) != graphsPoints.second.first.at(j).at(k) || graphsPoints.second.second.at(j).at(k) != graphsPoints.second.second.at(j).at(k))
         {
             return true;
         }
@@ -4398,153 +5232,603 @@ bool hasNAN(const std::pair<std::vector<std::vector<double>>, const std::vector<
     return false;
 }
 
-double distanceBetweenTwo(double x1, double y1, double x2, double y2)
+int formatInput(std::string &eq, const lessetB::CustomSymbols &customSymbols, const formatterFlags flags)
 {
-    return sqrt((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1));
-}
-
-template<typename T>
-double distanceBetweenTwo(T beg, T end)
-{
-    return sqrt((end.x-beg.x)*(end.x-beg.x)+(end.y-beg.y)*(end.y-beg.y));
-}
-
-ImPlotPoint markPoints(const std::vector<GraphEquation> &graphEquations, const size_t timeStationary,
-               const std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>> &graphsPoints, const lessetB::Options &options,
-               const ImPlotRect &limits, const size_t eqIndex, ImPlotSpec &pointsSpec, bool &hasShownMousePointText, SpecialPoint &closestSpecialPointToCursor)
-{
-    ImPlotPoint mousePointTextLocation(NAN,NAN);
-    bool textAbove{};
-    bool hasShownPoint{false};
-    double xPreviousPointMarked{-INFINITY};
-    size_t increment = 4/(fmax(1,graphEquations[eqIndex].timePerPoint.count()/16000));
-    if(increment<1) increment=1;
-    pointsSpec.MarkerFillColor=graphEquations[eqIndex].col;
-    pointsSpec.MarkerLineColor=graphEquations[eqIndex].col;
-    ImVec4 col;
-    ImGui::ColorConvertRGBtoHSV(graphEquations[eqIndex].col.x,graphEquations[eqIndex].col.y,graphEquations[eqIndex].col.z, col.x, col.y, col.z);
-    if(col.y>.5) col.y-=.2;
-    else col.y+=.2;
-    col.z=1;
-    col.w=1;
-    ImGui::ColorConvertHSVtoRGB(col.x, col.y, col.z, col.x, col.y, col.z);
-    ImPlot::PushStyleColor(ImPlotCol_InlayText,col);
-    if(timeStationary >= HIGH_PRECISION_DRAW_DELAY) increment = 5;
-
-    for(size_t i{increment}; i < graphsPoints.first.at(eqIndex).size() - 20; i += increment)
+    eq = lessetB::cleanInput(lessetB::replaceUnicode(eq),false);
+    int unclosed{};
+    if(flags & CLOSE_PARENTHESES)
     {
-        // Mouse point
-        ImPlotPoint mousePos = ImPlot::GetPlotMousePos();
-        if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) <
-               abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i + increment)) &&
-           abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) <
-               abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i - increment)) &&
-           !hasShownPoint)
-        {
-            hasShownPoint = true;
-            if(abs(mousePos.y - graphsPoints.second.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 5)
-            {
-
-                ImPlot::PlotScatter("##", &graphsPoints.second.at(eqIndex).at(i), 1, 0, graphsPoints.first.at(eqIndex).at(i), pointsSpec);
-                if(abs(mousePos.y - graphsPoints.second.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 20 &&
-                    !hasShownMousePointText)
-                {
-                    mousePointTextLocation=ImPlotPoint(graphsPoints.first.at(eqIndex).at(i),graphsPoints.second.at(eqIndex).at(i)-ImPlot::PixelsToPlot(ImVec2(0, 60)).y);
-                    hasShownMousePointText = true;
-                    std::string coordsFormatted = formatCoords(graphEquations[eqIndex], graphsPoints.first.at(eqIndex).at(i), graphsPoints.second.at(eqIndex).at(i), options);
-                    ImPlot::PlotText(coordsFormatted.c_str(), graphsPoints.first.at(eqIndex).at(i), graphsPoints.second.at(eqIndex).at(i), ImVec2(0, 30));
-                }
-            }
-        }
-
-        // Extremes and zeroes
-
-        if(( // (graphsPoints.first.at(j).at(i)<0 && graphsPoints.first.at(j).at(i+increment)>0) ||
-                (graphsPoints.second.at(eqIndex).at(i) < graphsPoints.second.at(eqIndex).at(i + increment) &&
-                graphsPoints.second.at(eqIndex).at(i) < graphsPoints.second.at(eqIndex).at(i - increment)) ||
-                (graphsPoints.second.at(eqIndex).at(i) > graphsPoints.second.at(eqIndex).at(i + increment) &&
-                graphsPoints.second.at(eqIndex).at(i) > graphsPoints.second.at(eqIndex).at(i - increment))) &&
-            (abs(graphsPoints.first.at(eqIndex).at(i) - xPreviousPointMarked) > abs(limits.X.Max - limits.X.Min) / 50))
-        {
-            if(!hasNAN(graphsPoints, eqIndex, increment, i))
-            {
-                xPreviousPointMarked = graphsPoints.first.at(eqIndex).at(i);
-                ImPlot::PlotScatter("##", &graphsPoints.second.at(eqIndex).at(i), 1, 0, graphsPoints.first.at(eqIndex).at(i),pointsSpec);
-
-                if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) < (limits.X.Max - limits.X.Min) / 10 &&
-                    abs(mousePos.y - graphsPoints.second.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 10)
-                {
-                    double distance = distanceBetweenTwo(ImPlotPoint(graphsPoints.first[eqIndex][i],graphsPoints.second[eqIndex][i]), mousePos);
-                    double oldDistance = distanceBetweenTwo(ImPlotPoint(closestSpecialPointToCursor.x,closestSpecialPointToCursor.y), mousePos);
-                    assert((oldDistance>=0 || oldDistance!=oldDistance) && distance>=0);
-                    if(oldDistance!=oldDistance || distance<oldDistance)
-                    {
-                        closestSpecialPointToCursor.eq=graphEquations[eqIndex].eq;
-                        closestSpecialPointToCursor.col=col;
-                        closestSpecialPointToCursor.x=graphsPoints.first[eqIndex][i];
-                        closestSpecialPointToCursor.y=graphsPoints.second[eqIndex][i];
-                    }
-
-                }
-            }
-        }
-        else if(((graphsPoints.second.at(eqIndex).at(i) > 0 && graphsPoints.second.at(eqIndex).at(i + increment) <= 0) ||
-                    (graphsPoints.second.at(eqIndex).at(i) < 0 && graphsPoints.second.at(eqIndex).at(i + increment) >= 0)) &&
-                (abs(graphsPoints.first.at(eqIndex).at(i) - xPreviousPointMarked) > abs(limits.X.Max - limits.X.Min) / 50))
-        {
-            if(!hasNAN(graphsPoints, eqIndex, increment, i))
-            {
-                xPreviousPointMarked = graphsPoints.first.at(eqIndex).at(i);
-                const float zero = 0;
-                ImPlot::PlotScatter("##", &zero, 1, 0, graphsPoints.first.at(eqIndex).at(i), pointsSpec);
-
-                if(abs(mousePos.x - graphsPoints.first.at(eqIndex).at(i)) < (limits.X.Max - limits.X.Min) / 10 &&
-                    abs(mousePos.y - graphsPoints.second.at(eqIndex).at(i)) < (limits.Y.Max - limits.Y.Min) / 10)
-                {
-                    std::string coordsFormatted = formatCoords(graphEquations[eqIndex], graphsPoints.first.at(eqIndex).at(i), zero, options);
-                    double distance = distanceBetweenTwo(ImPlotPoint(graphsPoints.first[eqIndex][i],graphsPoints.second[eqIndex][i]), mousePos);
-                    double oldDistance = distanceBetweenTwo(ImPlotPoint(closestSpecialPointToCursor.x,closestSpecialPointToCursor.y), mousePos);
-                    assert((oldDistance>=0 || oldDistance!=oldDistance) && distance>=0);
-                    if(oldDistance!=oldDistance || distance<oldDistance)
-                    {
-                        closestSpecialPointToCursor.eq=graphEquations[eqIndex].eq;
-                        closestSpecialPointToCursor.col=col;
-                        closestSpecialPointToCursor.x=graphsPoints.first[eqIndex][i];
-                        closestSpecialPointToCursor.y=0;
-                    }
-                }
-            }
-        }
+        unclosed = addClosingParentheses(eq);
     }
-    ImPlot::PushStyleColor(ImPlotCol_InlayText,ImVec4(1,1,1,1));
-    return mousePointTextLocation;
-}
-
-void setupPlot(const std::array<float, 2> &defaultBoundsX, const std::array<float, 2> &defaultBoundsY)
-{
-    ImPlotSpec specHidden;
-    specHidden.FillAlpha=0;
-    specHidden.LineColor=ImVec4(0,0,0,0);
-    specHidden.Flags=ImPlotColormapScaleFlags_NoLabel;
-    ImPlot::SetupAxes("", "", ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoGridLines|ImPlotAxisFlags_NoSideSwitch, ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoGridLines|ImPlotAxisFlags_NoSideSwitch);
-    ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_Horizontal);
-    ImPlot::PlotLine("", defaultBoundsX.data(), defaultBoundsY.data(), 2, specHidden);
-}
-
-int inputFormatter(GraphEquation &graphEquation, const Instance &instance)
-{
-    int unclosed = addClosingParentheses(graphEquation.eq);
-    replaceWithUnicode(graphEquation.eq, lessetB::globals::symbols, lessetB::globals::multiArgFunctions, instance.customSymbols);
-    addSeparatorsAfterFunctions(graphEquation.eq, instance, " ");
-    cleanWhitespace(graphEquation.eq);
+    else
+    {
+        auto copy = eq;
+        unclosed = addClosingParentheses(copy);
+    }
+    if(flags&UNICODE_SUBSTITUTION) replaceWithUnicode(eq, lessetB::globals::symbols, lessetB::globals::multiArgFunctions, customSymbols);
+    if(flags&SPACES_ARGUMENT_SEPARATORS) addSeparatorsAfterArgSeparators(eq, " ");
+    if(flags&SPACES_FUNCTIONS) addSeparatorsAfterFunctions(eq, customSymbols, " ");
+    addSeparatorsAroundParentheses(eq, " ", flags, customSymbols);
+    // cleanWhitespace(eq);
     return unclosed;
 }
 
-int inputFormatter(std::string &eq, const Instance &instance)
+std::string formatInput(const std::string &base,const formatterFlags flags, const lessetB::CustomSymbols &customSymbols)
 {
-    int unclosed = addClosingParentheses(eq);
-    replaceWithUnicode(eq, lessetB::globals::symbols, lessetB::globals::multiArgFunctions, instance.customSymbols);
-    addSeparatorsAfterFunctions(eq, instance, " ");
-    cleanWhitespace(eq);
-    return unclosed;
+    auto retVal = base;
+    formatInput(retVal,customSymbols,flags);
+    return retVal;
+}
+
+int formatInput(GraphEquation &graphEquation, const Instance &instance, const formatterFlags flags)
+{
+    return formatInput(graphEquation.eq, instance,flags);
+}
+
+int formatInput(std::string &eq, const Instance &instance, const formatterFlags flags)
+{
+    return formatInput(eq,instance.customSymbols,flags);
+}
+
+
+void plot3D(
+    std::map<std::string,std::string> &nothing, std::vector<GraphEquation> &graphEquations, std::string &graphEquation, size_t &timeStationary,
+    size_t &recalculateGraphIndex, int &maxIndividualGraphPoints,
+    std::pair<std::vector<std::vector<double>>, std::pair<std::vector<std::vector<double>>, std::vector<std::vector<double>>>> &graphsPoints,
+    bool &interpolateDiscontinuities, boost::multiprecision::cpp_complex<lessetB::maxPrecision> &aroundTruthinessLeniencyNum, bool &drawMany_Graphs,
+    std::vector<Instance> &instances, bool &recalculateGraphs, size_t &currInst, bool &prioritizeImplicitMultiplication, size_t &activeEquationsSize,
+    const ImVec2 &graphsPlotSize, lessetB::Options &options)
+{
+    std::string nothingStr;
+    ImGui::SetCursorPosY(80);
+
+    if(ImPlot3D::BeginPlot("Graphs", graphsPlotSize, ImPlot3DFlags_Equal | ImPlot3DFlags_NoTitle))
+    {
+
+        bool checkDiscontinuities{};
+        std::array<float,2> defaultBoundsX = {-10,10};
+        std::array<float,2> defaultBoundsY = {-10,10};
+        setupPlot3D(defaultBoundsX, defaultBoundsY, defaultBoundsY);
+        static ImPlot3DRange limits{};
+        ImPlot3DRange prevLimits{limits.Min, limits.Max};
+        limits = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range;
+
+        if(g_grid3D)
+        {
+            // 10x10 Grid
+            ImPlot3DSpec spec;
+            spec.Flags|=ImPlot3DItemFlags_NoFit;
+            spec.LineColor={1,1,1,.3};
+            constexpr double gridLineCount=3;
+            double x = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+            double y = ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min)/(gridLineCount+1);
+            double z = ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min)/(gridLineCount+1);
+
+            for(size_t i{}; i<gridLineCount; i++)
+            {
+                spec.LineColor={1,1,1,static_cast<float>((i+1)/(gridLineCount*5))};
+                x = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+                for(size_t i{}; i<gridLineCount; i++)
+                {
+                    std::array<double,2> xs {x,x};
+                    std::array<double,2> ys {ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max};
+                    std::array<double,2> zs {z,z};
+                    ImPlot3D::PlotLine(std::format("##{}",i).c_str(), &(*xs.cbegin()), &(*ys.cbegin()), &(*zs.cbegin()), 2,spec);
+                    x+=(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+                }
+                z += (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min)/(gridLineCount+1);
+            }
+            z = ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min)/(gridLineCount+1);
+            x = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+            for(size_t i{}; i<gridLineCount; i++)
+            {
+                spec.LineColor={1,1,1,static_cast<float>((i+1)/(gridLineCount*5))};
+                y = ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min)/(gridLineCount+1);
+                for(size_t i{}; i<gridLineCount; i++)
+                {
+                    std::array<double,2> xs {ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max};
+                    std::array<double,2> ys {y,y};
+                    std::array<double,2> zs {z,z};
+                    ImPlot3D::PlotLine(std::format("##{}",i).c_str(), &(*xs.cbegin()), &(*ys.cbegin()), &(*zs.cbegin()), 2,spec);
+                    y+=(ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min)/(gridLineCount+1);
+                }
+                z += (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min)/(gridLineCount+1);
+            }
+
+            x = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+            y = ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min)/(gridLineCount+1);
+            z = ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min)/(gridLineCount+1);
+
+            for(size_t i{}; i<gridLineCount; i++)
+            {
+                spec.LineColor={1,1,1,static_cast<float>((gridLineCount-i)/(gridLineCount*5))};
+                x = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min+(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+
+                for(size_t i{}; i<gridLineCount; i++)
+                {
+                    std::array<double,2> xs {x,x};
+                    std::array<double,2> ys {y,y};
+                    std::array<double,2> zs {ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max};
+                    ImPlot3D::PlotLine(std::format("##{}",i).c_str(), &(*xs.cbegin()), &(*ys.cbegin()), &(*zs.cbegin()), 2,spec);
+                    x+=(ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min)/(gridLineCount+1);
+                }
+                y += (ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max-ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min)/(gridLineCount+1);
+            }
+        }
+
+        if(g_showAxes)
+        {
+            ImPlot3DSpec spec;
+            spec.Flags|=ImPlot3DItemFlags_NoFit;
+            spec.LineColor=ImVec4(1,.2,.2,.5);
+            std::array<double,2> minToMax{ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max};
+            static std::array<double,2> zeroes{0,0};
+            ImPlot3D::PlotLine("##x", &(*minToMax.cbegin()), &(*zeroes.cbegin()), &(*zeroes.cbegin()), 2,spec);
+            spec.LineColor=ImVec4(.2,1,.2,.5);
+            minToMax={ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max};
+            ImPlot3D::PlotLine("##y", &(*zeroes.cbegin()), &(*minToMax.cbegin()), &(*zeroes.cbegin()), 2,spec);
+            spec.LineColor=ImVec4(.4,.6,1,.5);
+            minToMax={ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min,ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max};
+            ImPlot3D::PlotLine("##z", &(*zeroes.cbegin()), &(*zeroes.cbegin()), &(*minToMax.cbegin()), 2,spec);
+        }
+        if(g_showLimits)
+        {
+            // ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(1,.3,.3,.9));
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2);
+
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2);
+
+            // ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(.25,1,.25,.8));
+
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2);
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2);
+
+            // ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(.3,.7,1,1));
+
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max);
+            // ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min), options, true, true)
+            //                        .c_str(),
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max -
+            //                        (ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max - ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min) / 2,
+            //                    ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min);
+            ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(1,.3,.3,.9));
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max), options, true, true).c_str(),
+                               ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Max, 0, 0);
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min), options, true, true).c_str(),
+                               ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range.Min, 0, 0);
+
+            ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(.25,1,.25,.8));
+
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max), options, true, true).c_str(),
+                               0, ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Max,0);
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min), options, true, true).c_str(),
+                               0, ImPlot3D::GImPlot3D->CurrentPlot->Axes[1].Range.Min,0);
+
+            ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(.3,.7,1,1));
+
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max), options, true, true).c_str(),
+                               0, 0,ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Max);
+            ImPlot3D::PlotText(lessetB::formatNumber(std::format("{: .2f}", ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min), options, true, true).c_str(),
+                               0, 0,ImPlot3D::GImPlot3D->CurrentPlot->Axes[2].Range.Min);
+
+            ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText,ImVec4(1,1,1,1));
+        }
+
+        if(graphEquations.size() != 0)
+        {
+            if(graphEquations.size() != graphsPoints.first.size() || graphEquations.size() != graphsPoints.second.first.size())
+            {
+                graphsPoints.first.resize(graphEquations.size());
+                graphsPoints.second.first.resize(graphEquations.size());
+                graphsPoints.second.second.resize(graphEquations.size());
+            }
+
+            for(auto &eq : graphEquations)
+            {
+                if(eq.timePerPoint == std::chrono::nanoseconds()) eq.setTimePerPoint(instances[currInst]);
+            }
+            limits = ImPlot3D::GImPlot3D->CurrentPlot->Axes[0].Range;
+            if(!(prevLimits.Min == limits.Min && prevLimits.Max == limits.Max))
+            {
+                timeStationary = 0;
+            }
+            else timeStationary++;
+
+            size_t downsizeGraphIndex{static_cast<size_t>(-1)};
+            for(size_t j{}; j < graphsPoints.first.size(); j++)
+            {
+                auto &xCoordSet = graphsPoints.first[j];
+                bool precisionTooHigh =
+                    xCoordSet.size() > 2 &&
+                    (24 * abs(limits.Max - limits.Min) /
+                             (abs(limits.Max - limits.Min) / (maxIndividualGraphPoints / 10.) *
+                              (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION))) <
+                         xCoordSet.size() ||
+                     abs(xCoordSet[1] - xCoordSet[0]) / 30 >
+                         abs(limits.Max - limits.Min) / (maxIndividualGraphPoints * 10) *
+                             (fmin(graphEquations[j].timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)));
+                if(precisionTooHigh)
+                {
+                    downsizeGraphIndex = j;
+                    break;
+                }
+            }
+
+            double minimumPrecision{(activeEquationsSize / 2.f + 1)};
+            // Recalculate a graph when too many points have been saved for it... or recalculate the graph of recalculateGraphIndex. Only one graph
+            // per frame being recalculated is intentional.
+            if((downsizeGraphIndex != static_cast<size_t>(-1) && graphEquations.size() > downsizeGraphIndex &&
+                downsizeGraphIndex < graphsPoints.first.size() && graphsPoints.first.size() < MANY_GRAPHS &&
+                timeStationary < HIGH_PRECISION_DRAW_DELAY) ||
+               recalculateGraphIndex != static_cast<size_t>(-1))
+            {
+                if(recalculateGraphIndex != static_cast<size_t>(-1)) downsizeGraphIndex = recalculateGraphIndex;
+                {
+                    if(graphEquations.at(downsizeGraphIndex).fn.first.empty() && !recalculateGraphs &&
+                       !graphEquations.at(downsizeGraphIndex).disabled && !graphEquations.at(downsizeGraphIndex).eq.empty())
+                    {
+#ifdef LESSET_INCLUDE_DEBUG
+                        if(lessetB::globals::debugCout)
+                        {
+                            std::cout << "Recalculate single graph " << graphEquations.at(downsizeGraphIndex).eq << '\n';
+                            lessetB::globals::debugCoutUsed = true;
+                        }
+#endif
+                        graphEquation = graphEquations.at(downsizeGraphIndex).eq;
+                        lessetB::Options graphOptions{.graph=true,
+                                                      .xMin=limits.Min,
+                                                      .xMax=limits.Max,
+                                                      .xStep=abs(limits.Max - limits.Min) / (maxIndividualGraphPoints) *
+                                                          (fmin(graphEquations.at(downsizeGraphIndex).timePerPoint.count() / TARGET_PER_POINT_TIME +
+                                                                    0.5,
+                                                                MAX_POINT_REDUCTION)),
+                                                      .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                      .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                      .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                      .definesFunction=graphEquations.at(downsizeGraphIndex).fn.first,
+                                                    .graph3D=true};
+                        lessetB::evaluateEquation(graphOptions, true, false, graphEquation, nothing, nothingStr,instances[currInst].customSymbols);
+                        checkDiscontinuities = true;
+                        graphsPoints.first.at(downsizeGraphIndex) = lessetB::globals::points.first;
+                        graphsPoints.second.first.at(downsizeGraphIndex) = lessetB::globals::points.second.first;
+                        graphsPoints.second.second.at(downsizeGraphIndex) = lessetB::globals::points.second.second;
+                    }
+                    else
+                    {
+                        graphsPoints.first.at(downsizeGraphIndex) = std::vector<double>();
+                        graphsPoints.second.first.at(downsizeGraphIndex) = std::vector<double>();
+                        graphsPoints.second.second.at(downsizeGraphIndex) = std::vector<double>();
+                    }
+                }
+            }
+
+            // Quick, calculate the graph when the user re-enables it!
+            for(size_t i{}; i < graphEquations.size(); i++)
+            {
+                auto &currEq = graphEquations.at(i);
+                if(!currEq.disabled && graphsPoints.first.at(i).size() <= 18 && !currEq.eq.empty() && currEq.fn.first.empty())
+                {
+                    {
+#ifdef LESSET_INCLUDE_DEBUG
+                        if(lessetB::globals::debugCout)
+                        {
+                            std::cout << "Reactivating graph " << currEq.eq << '\n';
+                            lessetB::globals::debugCoutUsed = true;
+                        }
+#endif
+                        graphEquation = currEq.eq;
+                        lessetB::Options graphOptions{.graph=true,
+                                                      .xMin=limits.Min,
+                                                      .xMax=limits.Max,
+                                                      .xStep=abs(limits.Max - limits.Min) / (maxIndividualGraphPoints / 5) *
+                                                          (fmin(currEq.timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5, MAX_POINT_REDUCTION)),
+                                                      .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                      .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                      .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                      .definesFunction=currEq.fn.first,
+                                                      .graph3D=true};
+                        lessetB::evaluateEquation(graphOptions, true, false, graphEquation, nothing, nothingStr,instances[currInst].customSymbols);
+                        checkDiscontinuities = true;
+                        graphsPoints.first.at(i) = lessetB::globals::points.first;
+                        graphsPoints.second.first.at(i) = lessetB::globals::points.second.first;
+                        graphsPoints.second.second.at(i) = lessetB::globals::points.second.second;
+                    }
+                }
+            }
+
+            // Recalculate when moving
+            if(timeStationary == 0 && graphsPoints.first.size() < MANY_GRAPHS && !recalculateGraphs)
+            {
+#ifdef LESSET_INCLUDE_DEBUG
+                if(lessetB::globals::debugCout)
+                {
+                    std::cout << "Recalculating\n";
+                    lessetB::globals::debugCoutUsed = true;
+                }
+#endif
+
+                for(size_t j{}; j < graphEquations.size() && !(prevLimits.Min == limits.Min && prevLimits.Max == limits.Max); j++)
+                {
+
+                    if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
+                    {
+                        {
+#ifdef LESSET_INCLUDE_DEBUG
+                            if(lessetB::globals::debugCout)
+                            {
+                                std::cout << "Recalculating graph " << graphEquations.at(j).eq << '\n';
+                                lessetB::globals::debugCoutUsed = true;
+                            }
+#endif
+                            graphEquation = graphEquations.at(j).eq;
+
+                            lessetB::Options graphOptions{.graph=true,
+                                                          .xMin=limits.Min,
+                                                          .xMax=limits.Max,
+                                                          .xStep=abs(limits.Max - limits.Min) / (maxIndividualGraphPoints) * minimumPrecision*5 *
+                                                          (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME +
+                                                                    0.5,
+                                                                MAX_POINT_REDUCTION)),
+                                                          .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                          .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                          .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                          .definesFunction=graphEquations.at(j).fn.first,
+                                                        .graph3D=true};
+                            lessetB::evaluateEquation(graphOptions, true, false, graphEquation, nothing, nothingStr,instances[currInst].customSymbols);
+                            checkDiscontinuities = true;
+                            graphsPoints.first[j] = lessetB::globals::points.first;
+                            graphsPoints.second.first[j] = lessetB::globals::points.second.first;
+                            graphsPoints.second.second[j] = lessetB::globals::points.second.second;
+                        }
+                    }
+                    else
+                    {
+                        graphsPoints.first[j] = std::vector<double>();
+                        graphsPoints.second.first[j] = std::vector<double>();
+                        graphsPoints.second.second[j] = std::vector<double>();
+                    }
+                }
+            }
+            // Recalculate at a high precision
+            if(timeStationary == HIGH_PRECISION_DRAW_DELAY || recalculateGraphs)
+            {
+                timeStationary = HIGH_PRECISION_DRAW_DELAY;
+#ifdef LESSET_INCLUDE_DEBUG
+                if(lessetB::globals::debugCout)
+                {
+                    std::cout << "Recalculating at high precision\n";
+                    lessetB::globals::debugCoutUsed = true;
+                }
+#endif
+
+                if((activeEquationsSize >= MANY_GRAPHS && drawMany_Graphs) || activeEquationsSize < MANY_GRAPHS)
+                {
+                    for(size_t j{}; j < graphEquations.size(); j++)
+                    {
+
+                        if(graphEquations.at(j).fn.first.empty() && !graphEquations.at(j).disabled && !graphEquations.at(j).eq.empty())
+                        {
+                            {
+#ifdef LESSET_INCLUDE_DEBUG
+                                if(lessetB::globals::debugCout)
+                                {
+                                    std::cout << "Recalculating graph " << graphEquations.at(j).eq << '\n';
+                                    lessetB::globals::debugCoutUsed = true;
+                                }
+#endif
+                                graphEquation = graphEquations.at(j).eq;
+                                lessetB::Options graphOptions{.graph=true,
+                                                              .xMin=limits.Min,
+                                                              .xMax=limits.Max,
+                                                              .xStep=abs(limits.Max - limits.Min) / maxIndividualGraphPoints * minimumPrecision *
+                                                                  (fmin(graphEquations.at(j).timePerPoint.count() / TARGET_PER_POINT_TIME + 0.5,
+                                                                        MAX_POINT_REDUCTION)),
+                                                              .aroundTruthinessLeniency=(aroundTruthinessLeniencyNum),
+                                                              .interpolateDiscontinuities=interpolateDiscontinuities,
+                                                              .prioritizeImplicitMultiplication=prioritizeImplicitMultiplication,
+                                                              .definesFunction=graphEquations.at(j).fn.first,
+                                                            .graph3D=true};
+                                lessetB::evaluateEquation(graphOptions, true, false, graphEquation, nothing, nothingStr,instances[currInst].customSymbols);
+                                checkDiscontinuities = true;
+                                graphsPoints.first[j] = lessetB::globals::points.first;
+                                graphsPoints.second.first[j] = lessetB::globals::points.second.first;
+                                graphsPoints.second.second[j] = lessetB::globals::points.second.second;
+                            }
+                        }
+                        else
+                        {
+                            graphsPoints.first[j] = std::vector<double>();
+                            graphsPoints.second.first[j] = std::vector<double>();
+                            graphsPoints.second.second[j] = std::vector<double>();
+                        }
+                    }
+                }
+            }
+
+            ImPlot3DSpec spec{};
+            spec.Flags = ImPlot3DItemFlags_NoFit;
+            spec.LineWeight = 2.f;
+            ImPlotPoint mousePointTextLocation;
+            SpecialPoint closestSpecialPointToCursor;
+            bool hasShownMousePointText{};
+            for(size_t j{}; j < graphsPoints.first.size(); j++) // Disconnect discontinuities and hand points to ImPlot3D
+            {
+
+                // if(!isCurrentPlotHidden()) graphEquations.at(j).disabled=false;
+                if((graphEquations.size() >= MANY_GRAPHS && timeStationary < HIGH_PRECISION_DRAW_DELAY) ||
+                   (graphEquations.size() >= MANY_GRAPHS && !drawMany_Graphs))
+                    break;
+                if(lessetB::isEmptyEquation(graphEquations.at(j).eq) || !graphEquations.at(j).fn.first.empty())
+                {
+                    continue;
+                }
+                if(graphEquations.size() < MANY_GRAPHS && !interpolateDiscontinuities)
+                {
+                    for(size_t i{}; i < graphsPoints.first.at(j).size() && (checkDiscontinuities || recalculateGraphs || recalculateGraphIndex == j ||
+                                                                            timeStationary == 0 || timeStationary == HIGH_PRECISION_DRAW_DELAY);
+                        i++)
+                    {
+                        if(i + 1 < graphsPoints.first.at(j).size())
+                        {
+                            if(graphsPoints.first.at(j).at(i) > graphsPoints.first.at(j).at(i + 1))
+                            {
+                                graphsPoints.second.first.at(j).erase(graphsPoints.second.first.at(j).begin() + i);
+                                graphsPoints.first.at(j).erase(graphsPoints.first.at(j).begin() + i);
+                            }
+                        }
+                        if(i > 0 && i < graphsPoints.first.at(j).size() - 2)
+                        {
+                            const float previousDifference = (graphsPoints.second.first.at(j).at(i) - graphsPoints.second.first.at(j).at(i - 1)) /
+                                                             (graphsPoints.first.at(j).at(i) - graphsPoints.first.at(j).at(i - 1));
+                            const float difference = (graphsPoints.second.first.at(j).at(i + 1) - graphsPoints.second.first.at(j).at(i)) /
+                                                     (graphsPoints.first.at(j).at(i + 1) - graphsPoints.first.at(j).at(i));
+                            const float nextDifference = (graphsPoints.second.first.at(j).at(i + 2) - graphsPoints.second.first.at(j).at(i + 1)) /
+                                                         (graphsPoints.first.at(j).at(i + 2) - graphsPoints.first.at(j).at(i + 1));
+
+                            // Since this is merely an approximation of the derivative, it'll go crazy at a discontinuity, which is why the following
+                            // conditions work.
+                            if(!interpolateDiscontinuities &&
+                               ((difference != 0 && previousDifference == 0) ||
+                                // get rid of the next line if able
+                                (abs(difference) > abs(previousDifference) * MAX_CHANGE_FACTOR_SECOND &&
+                                 abs(difference) > abs(nextDifference) * MAX_CHANGE_FACTOR_SECOND) ||
+                                ((difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference > 0) ||
+                                 (difference < previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference < 0) ||
+                                 (difference > -previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference > 0) ||
+                                 (-difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference < 0))))
+                            {
+                                if(!isNoisy(graphsPoints.first.at(j), graphsPoints.second.first.at(j), i, g_graphResolution))
+                                {
+                                    // Basically prevent ImPlot3D from interpolating between points
+                                    graphsPoints.second.first.at(j).at(i) = NAN;
+                                    // if(graphEquations.size()>20)
+                                    // {
+                                    //     graphsPoints.second.first.at(j).at(i)=NAN;
+                                    // }
+                                    // else
+                                    // {
+
+                                    //     graphsPoints.second.first.at(j).insert(graphsPoints.second.first.at(j).cbegin()+i,NAN);
+                                    //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i,NAN);
+                                    //     i++;
+                                    //     graphsPoints.second.first.at(j).insert(graphsPoints.second.first.at(j).cbegin()+i+1,NAN);
+                                    //     graphsPoints.first.at(j).insert(graphsPoints.first.at(j).cbegin()+i+1,NAN);
+                                    //     i++;
+                                    // }
+                                }
+                            }
+                            {
+                                const float previousDifference =
+                                    (graphsPoints.second.second.at(j).at(i) - graphsPoints.second.second.at(j).at(i - 1)) /
+                                    (graphsPoints.first.at(j).at(i) - graphsPoints.first.at(j).at(i - 1));
+                                const float difference = (graphsPoints.second.second.at(j).at(i + 1) - graphsPoints.second.second.at(j).at(i)) /
+                                                         (graphsPoints.first.at(j).at(i + 1) - graphsPoints.first.at(j).at(i));
+                                const float nextDifference =
+                                    (graphsPoints.second.second.at(j).at(i + 2) - graphsPoints.second.second.at(j).at(i + 1)) /
+                                    (graphsPoints.first.at(j).at(i + 2) - graphsPoints.first.at(j).at(i + 1));
+
+                                // Since this is merely an approximation of the derivative, it'll go crazy at a discontinuity, which is why the
+                                // following conditions work.
+                                if(!interpolateDiscontinuities &&
+                                   ((difference != 0 && previousDifference == 0) ||
+                                    // get rid of the next line if able
+                                    (abs(difference) > abs(previousDifference) * MAX_CHANGE_FACTOR_SECOND &&
+                                     abs(difference) > abs(nextDifference) * MAX_CHANGE_FACTOR_SECOND) ||
+                                    ((difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference > 0) ||
+                                     (difference < previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference < 0) ||
+                                     (difference > -previousDifference * MAX_CHANGE_FACTOR_FIRST && difference < 0 && previousDifference > 0) ||
+                                     (-difference > previousDifference * MAX_CHANGE_FACTOR_FIRST && difference > 0 && previousDifference < 0))) &&
+                                   abs(difference) > abs(limits.Max - limits.Min))
+                                {
+                                    if(!isNoisy(graphsPoints.first.at(j), graphsPoints.second.second.at(j), i, g_graphResolution))
+                                    {
+                                        graphsPoints.second.second.at(j).at(i) = NAN;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                std::vector<ImU32> colors(graphsPoints.second.first[j].size());
+                spec.LineColor = graphEquations.at(j).col;
+                if(g_shade3D)
+                {
+
+                    for(size_t i{}; i+20<graphsPoints.second.first[j].size(); i+=20)
+                    {
+                        auto color = ImGui::GetColorU32(ImVec4ScalarMulExcludeW(graphEquations.at(j).col, lessetB::normalize<double>(i, graphsPoints.second.first[j].size(), 0)+0.5));
+                        for(size_t j{i}; j<i+20; j++) colors[j]= color;
+                    }
+                    spec.SetProp(ImPlot3DProp_LineColors,reinterpret_cast<ImU32*>(&(*colors.begin())));
+                }
+
+                if(timeStationary < HIGH_PRECISION_DRAW_DELAY ||
+                   ((drawMany_Graphs && graphEquations.size() >= MANY_GRAPHS) || graphEquations.size() < MANY_GRAPHS))
+                    ImPlot3D::PlotLine(std::string(graphEquations.at(j).eq + "##" + std::to_string(j)).c_str(), &(*graphsPoints.first.at(j).cbegin()),
+                                       &(*graphsPoints.second.second.at(j).cbegin()), &(*graphsPoints.second.first.at(j).cbegin()),
+                                       graphsPoints.second.first.at(j).size(), spec);
+
+                ImPlot3DSpec pointsSpec{};
+                pointsSpec.Flags = ImPlot3DItemFlags_NoFit;
+                pointsSpec.MarkerLineColor = ImVec4{0, 0, 0, .7};
+                pointsSpec.MarkerFillColor = ImVec4(1, 1, 1, 1);
+                // if(!isPreviousPlotHidden())
+                // {
+                //     graphEquations.at(j).disabled=false;
+                //     if(g_markSpecialPoints && activeEquationsSize < 25 &&  ImPlot3D::IsPlotHovered())
+                //     {
+                //         auto temp=markPoints(graphEquations, timeStationary, graphsPoints, options, limits, j, pointsSpec,
+                //         hasShownMousePointText,closestSpecialPointToCursor); if(temp.x==temp.x)
+                //         {
+                //             mousePointTextLocation=temp;
+                //         }
+                //     }
+                // }
+                // else graphEquations.at(j).disabled=true;
+            }
+            // if(!closestSpecialPointToCursor.eq.empty())
+            // {
+
+            //     bool textBelow = mousePointTextLocation.y+limits.Y.Max>closestSpecialPointToCursor.y;
+            //     ImPlot3D::PushStyleColor(ImPlotCol_InlayText,closestSpecialPointToCursor.col);
+            //     std::string coordsFormatted = formatCoords(GraphEquation(closestSpecialPointToCursor.eq), closestSpecialPointToCursor.x,
+            //     closestSpecialPointToCursor.y, options); ImPlot3D::PlotText(coordsFormatted.c_str(), closestSpecialPointToCursor.x,
+            //     closestSpecialPointToCursor.y, ImVec2(0, 30*(2*textBelow-1))); ImPlot3D::PushStyleColor(ImPlotCol_InlayText,ImVec4(1,1,1,1));
+            // }
+        }
+
+        ImPlot3D::EndPlot();
+    }
 }

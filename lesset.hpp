@@ -1,4 +1,8 @@
-
+#include <algorithm>
+#include <boost/multiprecision/cpp_bin_float.hpp>
+#include <boost/multiprecision/fwd.hpp>
+#include <climits>
+#include <variant>
 #ifdef LESSET
     #error "Only include lesset.hpp once."
 #endif
@@ -20,6 +24,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <future>
+#include <boost/math/special_functions.hpp>
+#include <map>
+#include <boost/unordered/concurrent_flat_map.hpp>
+
 struct Instance;
 
 namespace lessetB
@@ -37,8 +45,21 @@ namespace lessetB
 bool isValidInput(char);
 inline graphNum sscanfWrapper(const std::string &s)
 {
+    int successfullyConverted{};
     graphNumType re{},im{};
-    int successfullyConverted = sscanf(s.c_str(),"(%lf,%lf", &re,&im);
+    // Truncate if too many digits
+    if(s.length()>32)
+    {
+        std::string reStr=s.substr(1,s.find(',')-1);
+        std::string imStr=s.substr(s.find(',')+1);
+        if(imStr[imStr.length()-1]==')') imStr.pop_back();
+        reStr=reStr.substr(0,14);
+        imStr=imStr.substr(0,14);
+        std::string combined = reStr+','+imStr;
+        successfullyConverted=sscanf(combined.c_str(),"%lf,%lf", &re,&im);
+    }
+    else if(s.contains(',')) successfullyConverted = sscanf(s.c_str(),"(%lf,%lf", &re,&im);
+    else successfullyConverted = sscanf(s.c_str(),"%lf", &re)+1;
     assert(successfullyConverted==2);
     return {re,im};
 
@@ -152,6 +173,7 @@ enum class tokenType : char8_t
     MIX,
     MIN,
     ATAN2,
+    ATAN2_SQUARED,
     FROM_HEX,
     FROM_BIN,
     FROM_OCT,
@@ -159,6 +181,21 @@ enum class tokenType : char8_t
 
     CUSTOMFN,
     CUSTOMOP,
+    LERP,
+    SPLINE,
+
+    LIST,
+    LIST_INDEX,
+    LIST_LENGTH,
+
+    // These return lists
+    LIST_FN,
+    REPEAT,
+    SORT,
+    SHUFFLE,
+    UNIQUE,
+    FOREACH,
+
 
     INVALID, // Placeholder
 };
@@ -166,10 +203,21 @@ enum class tokenType : char8_t
 enum class tokenCategory : char8_t
 {
     NUMBER,
+    LIST,
     FUNCTION,
     SUBEXPR,
     OPERATOR,
     INVALID,
+};
+
+enum class optionFlags : char8_t
+{
+    GRAPH = 1<<0,
+    GRAPH3D = 1<<1,
+    PRETTY_FRACTIONS = 1<<2,
+    PRETTY_OTHER = 1<<3,
+
+
 };
 
 bool isNumberPart(char input);
@@ -182,7 +230,7 @@ struct Frac
 {
     float numer{};
     float denom{};
-    Frac(float inX, float inY) : numer(inX), denom(inY){}
+    // Frac(float inX, float inY) : numer(inX), denom(inY){}
 };
 
 struct Options
@@ -199,6 +247,8 @@ struct Options
     std::string definesFunction;
     bool prettyPrinting{true};
     std::string ans;
+    bool graph3D{};
+    bool fractions{};
 
 };
 
@@ -234,16 +284,26 @@ struct Operation
     }
 };
 
+struct List
+{
+    std::vector<std::string> m_values;
+    template<typename T> [[nodiscard]] T get(const size_t i) const
+    {
+        if constexpr(std::is_same<T,cpp_complex<maxPrecision>>()) return static_cast<cpp_complex<maxPrecision>>(m_values[i]);
+        else return sscanfWrapper(m_values[i]);
+    }
+    explicit List(const std::vector<std::string> &values) : m_values(values){};
+    List() = default;
+};
+
 struct CustomSymbols
 {
     std::unordered_map<std::string, std::string> m_variables;
     std::unordered_map<std::string, lessetB::Function> m_functions;
     std::unordered_map<std::string, lessetB::Operation> m_operations;
+    std::unordered_map<std::string, lessetB::List> m_lists;
 };
 
-bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCalculationsFile, std::string &equation, std::string &resultHistory,
-                      std::string &result, std::unordered_map<std::string, std::string> &userVariables,
-                      std::unordered_map<std::string, Function> &userFunctions, std::unordered_map<std::string, Operation> &userOperations);
 
 
 
@@ -255,7 +315,7 @@ class Token;
 #include "globals.hpp"
 
 
-[[nodiscard]] inline std::string cleanInput(const std::string& s)
+[[nodiscard]] inline std::string cleanInput(const std::string& s, bool changeSeparators = true)
 {
     std::string equation=s;
     if(equation.contains('#')) equation.erase(equation.find('#'));
@@ -263,8 +323,11 @@ class Token;
         if(equation.at(i) < ' ') equation.erase(i--, 1); // Delete unprintable characters and unicode
     for(size_t i{}; i < equation.length(); i++)
     {
-        if(globals::useDecimalComma && equation.at(i) == ',') equation.at(i) = '.';
-        if(globals::useDecimalComma && equation.at(i) == ';') equation.at(i) = ',';
+        if(changeSeparators)
+        {
+            if(globals::useDecimalComma && equation.at(i) == ',') equation.at(i) = '.';
+            if(globals::useDecimalComma && equation.at(i) == ';') equation.at(i) = ',';
+        }
         if(!(isValidInput(equation.at(i)))) equation.erase(equation.begin() + i--); // Basic garbage removal
     }
     return equation;
@@ -278,9 +341,9 @@ class Token
 
     std::string m_value{};
     graphNum m_num{NAN,NAN};
-    tokenType m_type{};
+    tokenType m_type{tokenType::INVALID};
     operatorAttributes m_info{NOP};
-    tokenCategory m_category{};
+    tokenCategory m_category{tokenCategory::INVALID};
     pass m_precedence{INITIAL};
 
 
@@ -386,9 +449,9 @@ class Token
         return type;
     }
     ///////////////////////////////////////////////
-    bool isAbs(std::string &input)
+    bool isAbs(const std::string &input)
     {
-        if((input.at(0)!='|') && input.find("abs(")!=0) return false;
+        if((input.at(0)!='|') && !input.starts_with("abs(")) return false;
 
         if(input.at(0)=='|') for(size_t i{1}; i<input.length()-1; i++) m_value.push_back(input.at(i));
         else for(size_t i{4}; i<input.length(); i++) m_value.push_back(input.at(i));
@@ -420,7 +483,7 @@ class Token
         return input;
     }
     ///////////////////////////////////////////////
-    [[nodiscard]]operatorAttributes determineOperatorAttributes()
+    [[nodiscard]]operatorAttributes determineOperatorAttributes() const
     {
         if(m_category==tokenCategory::OPERATOR)
         {
@@ -451,6 +514,8 @@ class Token
     {
         if(type==tokenType::NUMBER || type==tokenType::VARIABLE || type==tokenType::CONSTANT) return tokenCategory::NUMBER;
 
+        if(type==tokenType::LIST)                                                                                  return tokenCategory::LIST;
+
         if(type==tokenType::FUNCTION)                                                                              return tokenCategory::FUNCTION;
 
         if(type==tokenType::BINARYOP || type==tokenType::UNARYOP || type==tokenType::CUSTOMOP)                     return tokenCategory::OPERATOR;
@@ -464,8 +529,11 @@ class Token
 
     public:
 
+    Token()
+    = default;
+
     ///////////////////////////////////////////////
-    [[nodiscard]] pass precedence()
+    [[nodiscard]] pass precedence() const
     {
         if(m_precedence!=INITIAL) return m_precedence;
         if(m_category==tokenCategory::OPERATOR)
@@ -481,14 +549,13 @@ class Token
         }
     }
 
-    [[nodiscard]] operatorAttributes opAttribs()
+    [[nodiscard]] operatorAttributes opAttribs() const
     {
         return m_info;
     }
 
     explicit Token(std::string value)
     {
-
         if(globals::options.graph) // The things you do to make graphing faster...
         {
             if(value=="(0,1")
@@ -500,7 +567,6 @@ class Token
                 m_info=operatorAttributes::NOP;
                 return;
             }
-            bool isComplexNum{true};
             tokenType potentialNumberType{tokenType::INVALID};
             if(isRealNumber(value,true))
             {
@@ -515,8 +581,7 @@ class Token
             }
             int successfullyConverted{};
             m_num=sscanfWrapper(value, successfullyConverted);
-            if(successfullyConverted!=2) isComplexNum=false;
-            else
+            if(successfullyConverted==2)
             {
                 m_type=tokenType::CONSTANT;
                 m_category=tokenCategory::NUMBER;
@@ -569,7 +634,7 @@ class Token
     }
 
 
-    Token(const std::pair<std::string,std::string> var)
+    explicit Token(const std::pair<std::string,std::string>& var)
     {
         m_type=tokenType::CONSTANT;
         m_category=tokenCategory::NUMBER;
@@ -597,13 +662,18 @@ class Token
 
     Token(const std::string &value, tokenType type)
     {
+        if(type==tokenType::LIST_INDEX)
+        {
+            m_value=value;
+            m_type=type;
+            m_category=tokenCategory::SUBEXPR;
+            return;
+        }
         if(type==tokenType::INVALID)
         {
             m_value=value;
             m_type=type;
             m_category=tokenCategory::SUBEXPR;
-            m_precedence=precedence();
-            m_info=determineOperatorAttributes();
             return;
         }
         if(type!=tokenType::CUSTOMFN) isMultiArgFunction(value);
@@ -633,52 +703,19 @@ class Token
         m_info=determineOperatorAttributes();
     }
 
-    Token(tokenType type, const std::string value)
-    {
-        if(type==tokenType::INVALID)
-        {
-            m_value=value;
-            m_type=type;
-            m_category=tokenCategory::SUBEXPR;
-            m_precedence=precedence();
-            m_info=determineOperatorAttributes();
-            return;
-        }
-        if(isMultiArgFunction(value)!=tokenType::INVALID);
-        else if(type==tokenType::CONSTANT)
-        {
-            m_value=replaceConstants(value);
-            if(globals::nonNumericalConstants.find(value)==globals::nonNumericalConstants.end())
-            m_num=sscanfWrapper(m_value);
-        }
-        else if(type==tokenType::NUMBER)
-        {
-            m_num=sscanfWrapper("("+value+",0");
-            m_value=value;
-        }
-        else m_value=value;
-        if(type==tokenType::ABS)
-        {
-            std::string tmp=value;
-            m_value.clear();
-            isAbs(tmp);
-        }
-        m_type=type;
-        m_category=determineTokenCategory(type);
-        m_precedence=precedence();
-        m_info=determineOperatorAttributes();
-    }
+    Token(tokenType type, const std::string& value) : Token(value,type){}
 
     explicit Token(cpp_complex<maxPrecision> &value) :
-    m_type(tokenType::NUMBER), m_info(determineOperatorAttributes()), m_category(tokenCategory::NUMBER), m_precedence(precedence()), m_value(value.str(maxPrecision)){}
+    m_type(tokenType::NUMBER), m_info(determineOperatorAttributes()), m_category(tokenCategory::NUMBER), m_value(value.str(maxPrecision)), m_precedence(precedence()){}
 
 
     explicit Token(graphNum value) :
-    m_type(tokenType::NUMBER), m_info(determineOperatorAttributes()), m_category(tokenCategory::NUMBER), m_precedence(precedence()), m_num(value){}
+    m_type(tokenType::NUMBER), m_info(determineOperatorAttributes()), m_category(tokenCategory::NUMBER), m_num(value), m_precedence(precedence()){}
     ///////////////////////////////////////////////
     template<typename T>
     [[nodiscard]] T number(T xValue=NAN) const
     {
+        if(m_type==tokenType::LIST) return NAN;
         if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
         {
             if(xValue.real()!=NAN && this->m_type==tokenType::VARIABLE)
@@ -718,13 +755,14 @@ class Token
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 std::vector<Token> getTokens(const std::string&, bool resetFirstRun=false, bool noMemoize=false, const std::unordered_map<std::string, std::string> &fnCallParams=std::unordered_map<std::string, std::string>());
-void parseMultiArgFunction(const std::string &input, std::vector<Token> &tokens, std::string functionName, size_t &i, bool &inFunctionCall, size_t argCount=1);
+void parseMultiArgFunction(const std::string &input, std::vector<Token> &tokens, const std::string& functionName, size_t &i, bool &inFunctionCall, size_t argCount=1);
 inline Operation getOperationFromArgs(std::string &sig, const std::string &def, pass precedence, operatorAttributes info, std::unordered_map<std::string, Operation> &operationContainer);
 
 template<typename T=cpp_complex<maxPrecision>>
-T calculation(std::vector<Token>, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams=std::unordered_map<std::string, std::string>());
+std::variant<T,List> calculation(std::vector<Token>, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams=std::unordered_map<std::string, std::string>());
 
-std::pair<std::vector<graphNumType>,std::vector<graphNumType>> calculationCallerGraphing(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax);
+std::pair<std::vector<graphNumType>,std::vector<graphNumType>> calculationCallerGraphingOld(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax);
+[[nodiscard]] inline std::array<std::vector<graphNumType>,3> calculationCallerGraphing(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax, const bool graph3D);
 inline std::string calculationCallerTable(std::vector<Token> &tokens, cpp_complex<maxPrecision> xValue, cpp_complex<maxPrecision> xValueMax, size_t totalCalculations);
 
 template<typename T=cpp_complex<maxPrecision>>
@@ -745,9 +783,11 @@ T evaluateFromBin( const Token &arg);
 template <typename T>
 T evaluateFromOct( const Token &arg);
 
-template <typename T=cpp_complex<maxPrecision>> T evaluateAbs(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
-template <typename T=cpp_complex<maxPrecision>> T evaluateInrange(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
-template <typename T=cpp_complex<maxPrecision>> T evaluateIf(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template<typename T=cpp_complex<maxPrecision>> [[nodiscard]] std::variant<Token, T> evaluateAbs( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T=cpp_complex<maxPrecision>> T evaluateInRange(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+
+template<typename T> [[nodiscard]]
+std::variant<Token, T> evaluateIf(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T=cpp_complex<maxPrecision>> T evaluateLog(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T=cpp_complex<maxPrecision>> T evaluateRoot(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T=cpp_complex<maxPrecision>> T evaluateMean(const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
@@ -761,13 +801,31 @@ template <typename T=cpp_complex<maxPrecision>> T evaluateLcm(const Token &arg, 
 template <typename T=cpp_complex<maxPrecision>> T evaluateRound( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T=cpp_complex<maxPrecision>> T evaluateFloor( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T=cpp_complex<maxPrecision>> T evaluateAtan2( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
-template <typename T=cpp_complex<maxPrecision>> T evaluateCustomFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T=cpp_complex<maxPrecision>> T evaluateLerp( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T=cpp_complex<maxPrecision>> T evaluateSpline( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T=cpp_complex<maxPrecision>> T evaluateLength( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+
+template<typename T> [[nodiscard]]
+std::variant<Token, T> evaluateCustomFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+
+
+// List functions
+template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateRepeat( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateSort  ( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateShuffle( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateUnique( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateForeach( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+
 template<typename T> inline T sstepCmpl(T x);
 template<typename T> inline T sstep(T x);
 template<typename T> inline T normalize(T val, T max, T min);
+
 bool isEmptyEquation(std::string equation);
 void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, const std::string &separator);
-std::string formatNumber(std::string result, const Options &options, const bool noFractions=true, const bool noConstants=false);
+std::string formatNumber(std::string result, const Options &options, const bool noFractions=true, const bool noConstants=false, const int decimalPrecision=maxPrecision);
+
+inline bool isValidName(std::string &name, bool modifyName=false);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -808,35 +866,53 @@ std::string formatNumber(std::string result, const Options &options, const bool 
     }
     return equation;
 }
-inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCalculationsFile, std::string &equation, std::string &resultHistory,
-                             std::string &result, std::unordered_map<std::string, std::string> &userVariables,
-                             std::unordered_map<std::string, Function> &userFunctions,
-                             std::unordered_map<std::string, Operation> &userOperations)
+
+inline void setupContext(const Options &options, const CustomSymbols& ctx, bool reportErrors)
+{
+    globals::oss.precision(maxPrecision);
+    globals::error = false;
+
+    globals::userFunctions = ctx.m_functions;
+    globals::userVariables = ctx.m_variables;
+    globals::userOperations = ctx.m_operations;
+    globals::userLists = ctx.m_lists;
+
+    globals::options = options;
+    globals::reportErrors = reportErrors;
+    globals::tempLists.clear();
+
+    getTokens("", true);
+}
+
+#warning try to make this function obsolete soon
+inline bool evaluateEquation(Options &options, bool passedInAsArg, bool reportErrors, std::string &equation, std::map<std::string, std::string> &resultHistory,
+                             std::string &result, CustomSymbols& ctx)
 {
     #ifdef LESSET_INCLUDE_DEBUG
     // if(globals::debugCout)
     //     std::cout << "evaluateEquation()\n";
     #endif
-    globals::oss.precision(maxPrecision);
     std::string initialEquation = equation;
-    globals::error = false;
-    globals::userFunctions = userFunctions;
-    globals::userVariables = userVariables;
-    globals::userOperations = userOperations;
-    globals::passedInAsArg = passedInAsArg;
-    globals::passedCalculationsFile = passedCalculationsFile;
-    globals::options = options;
+    setupContext(options,ctx, reportErrors);
     std::ostringstream resultAsOSStream;
     resultAsOSStream.precision(maxPrecision);
-    getTokens("", true);
 
     if(equation.contains('#')) equation.erase(equation.find('#'));
 
-    if(equation.empty()) return globals::error;
+    if(equation.empty())
+    {
+        globals::points.first.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
+        return globals::error;
+    }
 
     if((!options.graph && equation=="fish.") || equation=="fish") // Fish.
     {
         result += "fish.";
+        globals::points.first.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
         return globals::error;
     }
 
@@ -848,14 +924,16 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
         globals::error = true;
         result += "No valid input\n";
         equation.clear();
-        globals::points.first = {};
-        globals::points.second = {};
+        globals::points.first.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
+
         return globals::error;
     }
 
     std::vector<Token> tokens = getTokens(equation);
 
-    if(!globals::errorMessage.empty() && !passedCalculationsFile)
+    if(!globals::errorMessage.empty() && !reportErrors)
     {
         globals::error = true;
         result = globals::errorMessage;
@@ -864,13 +942,15 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
         resultAsOSStream.clear();
         equation.clear();
         tokens.clear();
+        globals::points.first.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
         // globals::tokenMemory.clear();
 
         return globals::error;
     }
 
-    CustomSymbols symbols(userVariables,userFunctions,userOperations);
-    bool hasX = containsX(equation, symbols);
+    bool hasX = containsX(equation, ctx);
 
     if(tokens.size() == 0 && !options.graph)
     {
@@ -879,20 +959,44 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
         equation.clear();
         tokens.clear();
         globals::tokenMemory.clear();
+        globals::points.first.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
 
         return globals::error;
     }
 
+    bool resultIsNumeric{true};
+
     if(!hasX && !options.graph) // No x found
     {
-        resultAsOSStream << calculation<cpp_complex<maxPrecision>>(tokens, cpp_complex<maxPrecision>(NAN, NAN));
+        auto res = calculation<cpp_complex<maxPrecision>>(tokens,NAN);
+
+        if(std::holds_alternative<List>(res))
+        {
+            resultIsNumeric=false;
+            resultAsOSStream<<'[';
+            const auto &list = std::get<List>(res);
+            for(size_t i{}; i<list.m_values.size(); i++)
+            {
+                if(options.prettyPrinting)
+                {
+                    resultAsOSStream<<lessetB::formatNumber(list.m_values[i], options,false,false,globals::decimalPrecision);
+                }
+                else resultAsOSStream<<list.m_values[i];
+                if(i+1<list.m_values.size()) resultAsOSStream<<", ";
+            }
+            resultAsOSStream<<']';
+
+        }
+        else resultAsOSStream<<std::get<cpp_complex<maxPrecision>>(res);
 
         if(resultAsOSStream.str()=="nan")
         {
             globals::options.ans = "nan";
             resultAsOSStream.str("");
             resultAsOSStream.clear();
-            resultAsOSStream << "Not a Number";
+            // resultAsOSStream << "Not a Number";
         }
         else if(resultAsOSStream.str() == "-0")
         {
@@ -917,7 +1021,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
             }
         }
 
-        if(!passedCalculationsFile) result = resultAsOSStream.str();
+        if(!reportErrors) result = resultAsOSStream.str();
         else
         {
             result += equation + "=" + resultAsOSStream.str() + '\n';
@@ -937,7 +1041,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
             totalCalculations = 100'000;
         }
 
-        for(cpp_complex<maxPrecision> xValue{options.xMin, 0}; xValue.real() <= cpp_complex<maxPrecision>{options.xMax + 0.000'000'001}.real();
+        for(cpp_complex<maxPrecision> xValue{options.xMin, 0}; i<totalCalculations;
             xValue += options.xStep)
         {
             i++;
@@ -946,11 +1050,31 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
             xValueAsOSStream << xValue;
             xValue = static_cast<cpp_complex<maxPrecision>>(xValueAsOSStream.str());
 
-            resultAsOSStream << calculation<cpp_complex<maxPrecision>>(tokens, xValue);
+            auto res = calculation<cpp_complex<maxPrecision>>(tokens, xValue);
+
+            if(std::holds_alternative<List>(res))
+            {
+                resultIsNumeric=false;
+                resultAsOSStream<<'[';
+                const auto &list = std::get<List>(res);
+                for(size_t i{}; i<list.m_values.size(); i++)
+                {
+                    if(options.prettyPrinting)
+                    {
+                        resultAsOSStream<<lessetB::formatNumber(list.m_values[i], options,false,false,globals::decimalPrecision);
+                    }
+                    else resultAsOSStream<<list.m_values[i];
+                    if(i+1<list.m_values.size()) resultAsOSStream<<", ";
+                }
+                resultAsOSStream<<']';
+
+            }
+            else resultAsOSStream<<std::get<cpp_complex<maxPrecision>>(res);
+
             bool isNumber{true};
             if(resultAsOSStream.str()=="nan")
             {
-                resultAsOSStream.str("Not a Number");
+                // resultAsOSStream.str("Not a Number");
                 isNumber = false;
             }
             if(resultAsOSStream.str() == "-0")
@@ -1033,16 +1157,24 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
             resultAsOSStream.clear();
         }
     }
-    else if(!passedCalculationsFile && options.graph)
+    else if(!reportErrors && options.graph)
     {
         globals::points.first.clear();
-        globals::points.second.clear();
+        globals::points.second.first.clear();
+        globals::points.second.second.clear();
 
         if(hasX)
         {
             size_t threadCount{std::thread::hardware_concurrency()};
-            std::vector<std::future<std::pair<std::vector<graphNumType>, std::vector<graphNumType>>>> results;
+            std::vector<std::future<std::array<std::vector<graphNumType>,3>>> results;
             results.reserve(threadCount);
+
+            // // ImPlot3D stops rendering after 16384 points
+            // if(options.graph3D && (options.xMax.real()  -  options.xMin.real()) / globals::options.xStep.real() > 16384)
+            // {
+            //     options.xStep=(options.xMax.real()  -  options.xMin.real())/16384;
+            //     globals::options.xStep=options.xStep;
+            // }
             globals::points.first.reserve(static_cast<size_t>(abs(options.xMax - options.xMin).real() / options.xStep));
             // if(globals::options.xStep==0) globals::options.xStep=DBL_EPSILON;
 
@@ -1051,33 +1183,38 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
                 graphNumType perThreadRange{abs(options.xMax - options.xMin) / threadCount};
                 graphNumType thisThreadOffset{perThreadRange * i};
                 graphNumType thisThreadXValue{static_cast<graphNumType>(options.xMin + thisThreadOffset)};
-                results.push_back(std::async(calculationCallerGraphing, std::ref(tokens), thisThreadXValue, perThreadRange + thisThreadXValue));
+                results.push_back(std::async(calculationCallerGraphing, std::ref(tokens), thisThreadXValue, perThreadRange + thisThreadXValue,options.graph3D));
             }
 
             for(size_t i{}; i < threadCount; i++)
             {
-                std::pair<std::vector<graphNumType>, std::vector<graphNumType>> thisThreadPoints = results.at(i).get();
-                globals::points.first.append_range(thisThreadPoints.first);
-                globals::points.second.append_range(thisThreadPoints.second);
+                auto thisThreadPoints = results.at(i).get();
+                globals::points.first.append_range(thisThreadPoints[0]);
+                globals::points.second.first.append_range(thisThreadPoints[1]);
+                globals::points.second.second.append_range(thisThreadPoints[2]);
             }
         }
         else // Graphs without x are constant and thus only need to be
              // calculated once.
         {
-            graphNum value = calculation<graphNum>(tokens, NAN);
-            globals::options.xStep *= 6; // Less points
-            size_t amount = static_cast<size_t>((globals::options.xMax.real() - globals::options.xMin.real()) / globals::options.xStep.real()) + 3;
-            graphNumType xValue = static_cast<graphNumType>(globals::options.xMin.real());
-            globals::points.first.reserve(amount);
-            globals::points.second.reserve(amount);
-
-            for(size_t i{}; i < amount; i++) // A few extra points.
+            auto value = calculation<graphNum>(tokens, NAN);
+            if(std::holds_alternative<graphNum>(value))
             {
-                globals::points.first.emplace_back(xValue);
-                if(value.imag() == 0) globals::points.second.emplace_back(value.real());
-                else globals::points.second.emplace_back(NAN);
+                globals::options.xStep *= 6; // Less points
+                size_t amount = static_cast<size_t>((globals::options.xMax.real() - globals::options.xMin.real()) / globals::options.xStep.real()) + 3;
+                graphNumType xValue = static_cast<graphNumType>(globals::options.xMin.real());
+                globals::points.first.reserve(amount);
+                globals::points.second.first.reserve(amount);
+                globals::points.second.second.reserve(amount);
+                auto num = std::get<graphNum>(value);
+                for(size_t i{}; i < amount; i++) // A few extra points.
+                {
+                    globals::points.first.emplace_back(xValue);
+                    globals::points.second.first.emplace_back(num.real());
+                    globals::points.second.second.emplace_back(num.imag());
 
-                xValue += static_cast<graphNumType>(globals::options.xStep.real());
+                    xValue += static_cast<graphNumType>(globals::options.xStep.real());
+                }
             }
         }
         // if(globals::debugCout)
@@ -1090,7 +1227,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
     bool isFraction{};
     bool isKnownConstant{};
     if(options.graph) globals::error=false;
-    if(!globals::errorMessage.empty() && !passedCalculationsFile)
+    if(!globals::errorMessage.empty() && !reportErrors)
     {
         globals::error = true;
         result = globals::errorMessage;
@@ -1099,20 +1236,20 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
     }
 
     // Show results equal to a constant as that constant
-    if(!hasX && options.prettyPrinting && globals::valueToConstant.find(resultAsOSStream.str()) != globals::valueToConstant.end())
+    if(resultIsNumeric && !hasX && options.prettyPrinting && globals::valueToConstant.find(resultAsOSStream.str()) != globals::valueToConstant.end())
     {
         if(equation != resultAsOSStream.str())
         {
-            if(!passedCalculationsFile) result = globals::valueToConstant.find(resultAsOSStream.str())->second;
+            if(!reportErrors) result = globals::valueToConstant.find(resultAsOSStream.str())->second;
             isKnownConstant = true;
         }
     }
-    if(!hasX && resultAsOSStream.str().length() > 1 && options.prettyPrinting &&
+    if(resultIsNumeric && !hasX && resultAsOSStream.str().length() > 1 && options.prettyPrinting &&
        globals::valueToConstant.find(resultAsOSStream.str().substr(1)) != globals::valueToConstant.end())
     {
         if(equation != globals::valueToConstant.find(resultAsOSStream.str().substr(1))->second)
         {
-            if(!passedCalculationsFile) result = "-" + globals::valueToConstant.find(resultAsOSStream.str().substr(1))->second;
+            if(!reportErrors) result = "-" + globals::valueToConstant.find(resultAsOSStream.str().substr(1))->second;
             // else
             // {
             //     result += "-" + equation + "=" + globals::valueToConstant.find(resultAsOSStream.str().substr(1))->second + '\n';
@@ -1122,7 +1259,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
     }
 
     // Check for fractions
-    if(!hasX && options.prettyPrinting && isRealNumber(resultAsOSStream.str(), true) && !isKnownConstant &&
+    if(resultIsNumeric && !hasX && options.fractions && isRealNumber(resultAsOSStream.str(), true) && !isKnownConstant &&
        resultAsOSStream.str().find('e') == std::string::npos)
     {
         Frac frac = decimalToFraction(static_cast<cpp_complex<maxPrecision>>(resultAsOSStream.str()));
@@ -1134,7 +1271,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
 
         // Just try a couple times with more and more decimal places and see if
         // the funny spits out a reasonable fraction lmao
-        for(size_t i{10}; (frac.numer == INFINITY || abs(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(), false, true), NAN) -
+        for(size_t i{10}; (frac.numer == INFINITY || abs(std::get<cpp_complex<maxPrecision>>(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(), false, true), NAN)) -
                                                          static_cast<cpp_complex<maxPrecision>>(currentResult))
                                                              .real() >= cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real()) &&
                           i <= 20;
@@ -1149,15 +1286,15 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
            // std::fmod(frac.y,10)!=0 && // Stops something like 3.307->
            // 3307/1000
            frac.denom != 1 && abs(frac.numer) != INFINITY &&
-           abs(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(), false, true), NAN) -
+           abs(std::get<cpp_complex<maxPrecision>>(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(), false, true), NAN)) -
                static_cast<cpp_complex<maxPrecision>>(currentResult).real()) < cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real())
         {
             isFraction = true;
-            if(!passedCalculationsFile) result = resultAsOSStream.str();
+            if(!reportErrors) result = resultAsOSStream.str();
             else result += equation + "=" + resultAsOSStream.str() + '\n';
         }
     }
-    if(globals::decimalPrecision != maxPrecision && !isKnownConstant && !isFraction && !hasX && !options.graph)
+    if(resultIsNumeric && globals::decimalPrecision != maxPrecision && !isKnownConstant && !isFraction && !hasX && !options.graph)
     {
         // Total hack. I don't care though.
         std::ostringstream oss;
@@ -1169,8 +1306,8 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
                                                         NAN, std::unordered_map<std::string, std::string>());
         result = oss.str();
     }
-    if(!hasX && !isKnownConstant) options.ans = result;
-    if(!hasX && !isKnownConstant && !options.graph && options.prettyPrinting && !isFraction && result.find('e') == std::string::npos)
+    if(resultIsNumeric && !hasX && !isKnownConstant) options.ans = result;
+    if(resultIsNumeric && !hasX && !isKnownConstant && !options.graph && options.prettyPrinting && !isFraction && result.find('e') == std::string::npos)
     {
         addSeparatorAroundDigitGroups(result, '.', globals::separator);
     }
@@ -1183,7 +1320,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
             if(result.at(i) == '.') result.at(i) = ',';
     }
 
-    for(size_t i{1}; i < result.length() - 2 && result.length() > 2 && !globals::error && !passedInAsArg; i++)
+    for(size_t i{1}; resultIsNumeric && i < result.length() - 2 && result.length() > 2 && !globals::error && !passedInAsArg; i++)
     {
         if(std::isdigit(result.at(i - 1)) && result.at(i) == 'e' && (result.at(i + 1) == '-' || result.at(i + 1) == '+') &&
            std::isdigit(result.at(i + 2)))
@@ -1193,17 +1330,20 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool passedCa
         }
     }
 
-    if(!hasX && !passedCalculationsFile && !options.graph)
+    if(!hasX && !reportErrors && !options.graph)
     {
-        // This caused me immense pain
-        std::string addToHistory = '\n' + initialEquation + "=" + result;
-        if(resultHistory.find(addToHistory) == std::string::npos) resultHistory += addToHistory;
+        if(!resultHistory.contains(initialEquation))
+        {
+            resultHistory.insert({initialEquation,result});
+        }
+        else resultHistory[initialEquation]=result;
     }
 
 cleanup:
     globals::fnCallParams.clear();
     globals::prevUserFunctions = globals::userFunctions;
     globals::prevUserOperations = globals::userOperations;
+    globals::tempLists.clear();
     resultAsOSStream.str("");
     resultAsOSStream.clear();
     equation.clear();
@@ -1216,7 +1356,7 @@ cleanup:
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-[[nodiscard]] inline std::pair<std::vector<graphNumType>, std::vector<graphNumType>> calculationCallerGraphing(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax)
+[[nodiscard]] inline std::pair<std::vector<graphNumType>, std::vector<graphNumType>> calculationCallerGraphingOld(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax)
 {
     // if(threadNumber==std::thread::hardware_concurrency()-1) xValueMax+=static_cast<graphNumType>(globals::options.xStep);
     std::pair<std::vector<graphNumType>, std::vector<graphNumType>> points;
@@ -1226,10 +1366,57 @@ cleanup:
     for(graphNumType previousXValue{NAN}; xValue < xValueMax; xValue += static_cast<graphNumType>(globals::options.xStep.real()))
     {
         if(previousXValue == xValue) return points;
-        graphNum result = calculation<graphNum>(tokens, xValue);
+        auto res = calculation<graphNum>(tokens, xValue);
+        graphNum result=NAN;
+        if(std::holds_alternative<graphNum>(res))
+        {
+            result=std::get<graphNum>(res);
+        }
         points.first.emplace_back(xValue);
         if(abs(result.imag()) == 0) points.second.emplace_back(result.real());
         else points.second.emplace_back(NAN);
+        previousXValue = xValue;
+    }
+    return points;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+[[nodiscard]] inline std::array<std::vector<graphNumType>,3> calculationCallerGraphing(std::vector<Token> &tokens, graphNumType xValue, graphNumType xValueMax,const bool graph3D)
+{
+    #warning make this support multiple graphs if calculation returns a list
+    // if(threadNumber==std::thread::hardware_concurrency()-1) xValueMax+=static_cast<graphNumType>(globals::options.xStep);
+    std::array<std::vector<graphNumType>,3> points;
+    for(auto &vec : points)
+    {
+        vec.reserve((xValueMax - xValue) / static_cast<graphNumType>(globals::options.xStep.real()));
+    }
+
+    for(graphNumType previousXValue{NAN}; xValue < xValueMax; xValue += static_cast<graphNumType>(globals::options.xStep.real()))
+    {
+        if(previousXValue == xValue) return points;
+        auto res = calculation<graphNum>(tokens, xValue);
+        graphNum result=NAN;
+        if(std::holds_alternative<graphNum>(res))
+        {
+            result=std::get<graphNum>(res);
+        }
+        else if(std::holds_alternative<List>(res))
+        {
+
+        }
+        points[0].emplace_back(xValue);
+        if(graph3D)
+        {
+            points[1].emplace_back(result.real());
+            points[2].emplace_back(result.imag());
+        }
+        else
+        {
+            if(abs(result.imag()) == 0) points[1].emplace_back(result.real());
+            else points[1].emplace_back(NAN);
+            points[2].emplace_back(INFINITY);
+        }
         previousXValue = xValue;
     }
     return points;
@@ -1244,7 +1431,7 @@ cleanup:
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &tokens, std::string functionName, size_t &i, bool &inFunctionCall, size_t argCount)
+inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &tokens, const std::string& functionName, size_t &i, bool &inFunctionCall, size_t argCount)
 {
     size_t initialI{i};
     i=0;
@@ -1276,7 +1463,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
                 currentToken.push_back(input.at(i));
                 if(nestingLevel==0 || i==input.length()-1)
                 {
-                    if(argCount>argFound && !globals::passedCalculationsFile)
+                    if(argCount>argFound && !globals::reportErrors)
                     {
                         globals::errorMessage+="Too few arguments for function \"";
                         globals::errorMessage+=functionName;
@@ -1305,7 +1492,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 // Pretty much a lexer.
-[[nodiscard]] inline std::vector<Token> getTokens(const std::string &input, bool resetFirstRun, bool noMemoize, const std::unordered_map<std::string, std::string> &customCallParams)
+[[nodiscard]] inline std::vector<Token> getTokens(const std::string &input, bool resetFirstRun, bool noMemoize, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
 
     for(std::pair<std::string,Function> fn : globals::userFunctions)
@@ -1362,36 +1549,41 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
     for(size_t i{}; i<inputLen; i++)
     {
         // Parse |x|... or ||x|| if the user hates me... or ||||x||||. whatever.
-        if(input.at(i)=='|') for(;i<inputLen; i++)
+        if(input[i]=='|' && i+1<inputLen && input[i+1]!='|')
         {
-            if(!inFunctionCall)
+            for(;i<inputLen; i++)
             {
-                for(;input.at(i)=='|' && i+1<inputLen;i++)
+                if(!inFunctionCall)
                 {
-                    absNestingLevel++;
-                    currentToken.push_back('|');
+                    for(;input.at(i)=='|' && i+1<inputLen;i++)
+                    {
+                        absNestingLevel++;
+                        currentToken.push_back('|');
+                    }
+                    inFunctionCall=true;
                 }
-                inFunctionCall=true;
-            }
-            if(input.at(i)==')') nestingLevel--;
-            else if(input.at(i)=='(') nestingLevel++;
-            if(nestingLevel==0 && input.at(i)=='|') absNestingLevel--;
-            if(absNestingLevel<0)
-            {
-                globals::errorMessage+="Bad absolute value parentheses\n";
-                globals::error=true;
-                break;
-            }
-            if((nestingLevel==0 && absNestingLevel==0 && nestingLevel==0 && input.at(i)=='|') ||
-               (i==input.length()-1))
-            {
-                currentToken.push_back(input.at(i));
-                tokens.emplace_back(currentToken,tokenType::ABS);
-                break;
-            }
-            else if(i==input.length()-1 && input.at(i)!='|') continue;
+                if(input.at(i)==')') nestingLevel--;
+                else if(input.at(i)=='(') nestingLevel++;
+                if(nestingLevel==0 && input.at(i)=='|') absNestingLevel--;
+                if(absNestingLevel<0)
+                {
+                    globals::errorMessage+="Bad absolute value parentheses\n";
+                    globals::error=true;
+                    break;
+                }
+                if((nestingLevel==0 && absNestingLevel==0 && nestingLevel==0 && input.at(i)=='|') ||
+                (i==input.length()-1))
+                {
 
-            currentToken.push_back(input.at(i));
+                    currentToken.push_back(input.at(i));
+                    tokens.emplace_back(currentToken,tokenType::ABS);
+                    // if(!(i==input.length()-1)) i++;
+                    break;
+                }
+                else if(i==input.length()-1 && input.at(i)!='|') continue;
+
+                currentToken.push_back(input.at(i));
+            }
         }
 
         // Parse MultiArg Functions
@@ -1452,7 +1644,34 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
                 if(nestingLevel==0 || i==inputLen-1) break;
             }
 
-        if(customCallParams!=std::unordered_map<std::string, std::string>())
+        // Parse List Index
+        if(currentToken.empty() && i<inputLen && input.at(i)=='[')
+        {
+            i++;
+            for(; i<input.length(); i++)
+            {
+                if(input.at(i)=='[')
+                {
+                    globals::error=true;
+                    globals::errorMessage+="Bad List Index Expression\n";
+
+                }
+                if(input.at(i)==']') break;
+                currentToken.push_back(input.at(i));
+                if(i==inputLen-1) break;
+            }
+            if(!currentToken.length())
+            {
+                globals::error=true;
+                globals::errorMessage+="Empty List Index Expression\n";
+
+            }
+            tokens.emplace_back(currentToken,tokenType::LIST_INDEX);
+            currentToken.clear();
+            continue;
+        }
+
+        if(fnCallParams!=std::unordered_map<std::string, std::string>())
         {
             std::string candidate;
             int j{MAX_KEYWORD_LENGTH};
@@ -1461,11 +1680,11 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
             {
                 candidate=input.substr(i,j);
 
-                if(customCallParams.find(candidate)!=customCallParams.end())
+                if(fnCallParams.find(candidate)!=fnCallParams.end())
                 {
                     currentToken=" ";
                     inFunctionCall=true;
-                    tokens.emplace_back(std::pair<std::string,std::string>(candidate,customCallParams.at(candidate)));
+                    tokens.emplace_back(std::pair<std::string,std::string>(candidate,fnCallParams.at(candidate)));
                     i+=j-1;
                     break;
                 }
@@ -1481,18 +1700,24 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
             for(; j>0; j--) // Check short substrs ahead of where you are in equation in descending size and match against known symbols
             {
                 candidate=input.substr(i,j);
-                if(globals::symbols.find(candidate)!=globals::symbols.end() ||
-                   globals::userVariables.find(candidate)!=globals::userVariables.end() ||
-                   globals::userOperations.find(candidate)!=globals::userOperations.end())
+                if(globals::symbols.contains(candidate) ||
+                   globals::userVariables.contains(candidate)||
+                   globals::userOperations.contains(candidate) ||
+                   globals::userLists.contains(candidate) ||
+                   globals::tempLists.contains(currentToken))
                 {
                     currentToken=candidate;
-                    if(globals::symbols.find(candidate)!=globals::symbols.end())
+                    if(globals::symbols.contains(candidate))
                     {
                         tokens.emplace_back(currentToken,globals::symbols.at(candidate));
                     }
-                    else if(globals::userOperations.find(candidate)!=globals::userOperations.end())
+                    else if(globals::userOperations.contains(candidate))
                     {
                         tokens.emplace_back(currentToken,globals::userOperations.at(candidate));
+                    }
+                    else if(globals::userLists.contains(candidate) || globals::tempLists.contains(currentToken))
+                    {
+                        tokens.emplace_back(currentToken,tokenType::LIST);
                     }
                     else tokens.emplace_back(currentToken,tokenType::CONSTANT);
                     i+=j-1;
@@ -1511,7 +1736,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
         {
             bool seenE{};
             bool seenDecimalPoint{};
-            for(; i<inputLen && std::isdigit(input[i]) || // 5
+            for(; (i<inputLen && std::isdigit(input[i])) || // 5
 
                 ( i+1<inputLen && input[i]=='.' && !seenDecimalPoint && std::isdigit(input[i+1]) ) || // .5
 
@@ -1548,6 +1773,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
 
         if(inFunctionCall) currentToken.clear();
         if(!currentToken.empty()) tokens.emplace_back(currentToken);
+        else if(!inFunctionCall) tokens.emplace_back("",tokenType::INVALID);
         currentToken.clear();
         inFunctionCall=false;
     }
@@ -1600,49 +1826,21 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
             tokens.insert(tokens.end(), Token(newSubexpr,tokenType::SUBEXPR));
         }
     }
+    while(tokens.size() && tokens[tokens.size()-1].type()==tokenType::INVALID) tokens.pop_back();
 
     // Implicit multiplication, removing unary plus, so on
     for(size_t i{1}; i<tokens.size(); i++)
     {
         using enum tokenCategory;
-        const Token implicitMultiply(tokenType::BINARYOP, "h*");
-
-        // Example: 4!!3-> 4!! h* 3
-        if(tokens.at(i).category() == NUMBER &&
-           (tokens.at(i - 1).category() == OPERATOR && (tokens.at(i - 1).opAttribs() & U_POSTFIX) && tokens.at(i - 1).precedence() < MULTIPLICATION))
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
-
-        // Example: 3x-> 3 h* x
-        if((tokens.at(i).type() == tokenType::VARIABLE || tokens.at(i).type() == tokenType::CONSTANT) && tokens.at(i - 1).category() == NUMBER)
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
-
-        // Example: x3-> x h* 3
-        if(tokens.at(i).category() == NUMBER && (tokens.at(i - 1).type() == tokenType::VARIABLE || tokens.at(i - 1).type() == tokenType::CONSTANT))
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
-
-        // Example: 3sin x-> 3 h* sinx
-        if(tokens.at(i).type() == tokenType::FUNCTION && tokens.at(i - 1).category() == NUMBER ||
-          (tokens.at(i).type() == tokenType::CUSTOMOP && tokens.at(i).opAttribs() & U_PREFIX && tokens.at(i).precedence() < MULTIPLICATION && tokens.at(i - 1).category() == NUMBER))
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
-
-
-        // Example: 3(expr)-> 3 h* (expr)
-        if((tokens.at(i).category() == SUBEXPR || tokens.at(i).type() == tokenType::FUNCTION) && tokens.at(i - 1).category() != OPERATOR &&
-           tokens.at(i - 1).type() != tokenType::FUNCTION)
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
-
-        // Example: (expr)3 -> (expr) h* 3
-        if(tokens[i - 1].category() == SUBEXPR && tokens[i].category() != OPERATOR && tokens[i].category() != SUBEXPR)
-            tokens.emplace(tokens.begin() + i++, implicitMultiply);
 
         // Example: 3-3 -> 3+-3, (expr)-3 -> (expr)+-3
         // Reason: Binary minus is a lie lol
-        if(tokens.at(i).value() == "-" && ((tokens.at(i - 1).category() == NUMBER || tokens.at(i - 1).category() == SUBEXPR) ||
+        if(tokens.at(i).value() == "-" && ((tokens.at(i - 1).category() == NUMBER || tokens.at(i - 1).category() == LIST || tokens.at(i - 1).category() == SUBEXPR) ||
                                              (tokens.at(i - 1).opAttribs() & U_POSTFIX)))
             tokens.emplace(tokens.begin() + i++, Token(tokenType::BINARYOP, "+"));
 
         // Delete unary plus since it does jack
-        if(tokens.at(i).value() == "+" && tokens.at(i - 1).category() != NUMBER && (!(tokens.at(i - 1).opAttribs() & U_POSTFIX)) && tokens.at(i - 1).category() != SUBEXPR)
+        if(tokens.at(i).value() == "+" && (tokens.at(i - 1).category() != NUMBER && tokens.at(i - 1).category() != LIST ) && (!(tokens.at(i - 1).opAttribs() & U_POSTFIX)) && tokens.at(i - 1).category() != SUBEXPR)
             tokens.erase(tokens.begin() + i--);
     }
 
@@ -1667,38 +1865,119 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
         else break;
     }
 
-    if(globals::errorMessage.empty() && !noMemoize && customCallParams.empty()) globals::tokenMemory.emplace(input,tokens);
+    if(globals::errorMessage.empty() && !noMemoize && fnCallParams.empty()) globals::tokenMemory.emplace(input,tokens);
     return tokens;
 }
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename T>
-void handlePostfixUnary(std::vector<Token> &tokens, int &i, T xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+template <typename T>
+void handlePostfixUnary(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-    T evaluatedUnary=evaluateUnary<T>(tokens.at(i), tokens.at(i+1), xValue);
-    tokens.at(i)=Token(evaluatedUnary);
-    tokens.erase(tokens.begin()+i+1);
+    T evaluatedUnary = evaluateUnary<T>(tokens.at(i), tokens.at(i + 1), xValue);
+    tokens.at(i) = Token(evaluatedUnary);
+    tokens.erase(tokens.begin() + i + 1);
+    i--;
+}
+
+template <typename T>
+void handlePrefixUnary(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    T evaluatedUnary = evaluateUnary<T>(tokens.at(i), tokens.at(i - 1), xValue);
+    tokens.at(i - 1) = Token(evaluatedUnary);
+    tokens.erase(tokens.begin() + i);
+    i--;
+}
+
+template <typename T>
+void handleBinary(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    T evaluatedBinary = evaluateBinary<T>(tokens.at(i - 2), tokens.at(i - 1), tokens.at(i), xValue);
+    tokens.at(i - 2) = Token(evaluatedBinary);
+    tokens.erase(tokens.begin() + i - 1, tokens.begin() + i + 1);
+    i -= 2;
+}
+
+const List getListFromToken(Token &tok)
+{
+    if(tok.type()!=tokenType::LIST) return {};
+    if(globals::userLists.contains(tok.value()))
+    {
+        return globals::userLists[tok.value()];
+    }
+    else if(globals::tempLists.contains(tok.value()))
+    {
+        List list;
+        globals::tempLists.cvisit(tok.value(), [&](const auto& val){list=val.second;});
+        // globals::tempLists.erase(tok.value());
+        return list;
+    }
+    return {};
+
+}
+
+template <typename T>
+std::string numToString(T n)
+{
+    if constexpr (std::is_same_v<T, boost::multiprecision::number<boost::multiprecision::backends::cpp_bin_float<100>>>) // Called by full name to avoid substitution failure
+    {
+        return n.str();
+    }
+    else if constexpr (std::is_same_v<T, cpp_complex<maxPrecision>>)
+    {
+        return n.str();
+    }
+    else if constexpr (std::is_same_v<T, graphNum>) return std::format("({},{})",n.real(),n.imag());
+    else return std::to_string(n);
+}
+
+template <typename T>
+void handlePostfixUnaryList(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    Token evaluatedUnary = evaluateUnaryList<T>(tokens.at(i), tokens.at(i + 1), xValue);
+    tokens.at(i) = evaluatedUnary;
+    tokens.erase(tokens.begin() + i+1);
+}
+
+template <typename T>
+void handlePrefixUnaryList(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    Token evaluatedUnary = evaluateUnaryList<T>(tokens.at(i), tokens.at(i - 1), xValue);
+    tokens.at(i - 1) = evaluatedUnary;
+    tokens.erase(tokens.begin() + i);
     i--;
 }
 
 template<typename T>
-void handlePrefixUnary(std::vector<Token> &tokens, int &i, T xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+void handleBinaryList(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-    T evaluatedUnary=evaluateUnary<T>(tokens.at(i), tokens.at(i-1), xValue);
-    tokens.at(i-1)=Token(evaluatedUnary);
-    tokens.erase(tokens.begin()+i);
-    i--;
-}
+    // This code is peak laziness slop
+    std::string name;
+    for(size_t j{}; j<=2; j+=2)
+    {
+        if(tokens[i-j].type()!=tokenType::LIST)
+        {
+            T num = tokens[i-j].number(xValue);
+            size_t n = getListFromToken(tokens[i-(2-j)]).m_values.size();
+            List asList;
+            std::string asStr = numToString(num);
+            for(size_t i{}; i<n; i++)
+            {
+                asList.m_values.emplace_back(asStr);
+            }
+            name = std::format("\\{}",globals::tempLists.size());
+            tokens[i-j]={name,tokenType::LIST};
+            globals::tempLists.emplace(name,asList);
+        }
+    }
 
-template<typename T>
-void handleBinary(std::vector<Token> &tokens, int &i, T xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
-{
-    T evaluatedBinary=evaluateBinary<T>(tokens.at(i-2), tokens.at(i-1), tokens.at(i), xValue);
-    tokens.at(i-2)=Token(evaluatedBinary);
+    Token evaluatedBinary=evaluateBinaryList<T>(tokens.at(i-2), tokens.at(i-1), tokens.at(i), xValue);
+    tokens.at(i-2)=evaluatedBinary;
     tokens.erase(tokens.begin()+i-1,tokens.begin()+i+1);
     i-=2;
+    // if(!name.empty())
+    //     globals::tempLists.erase(name);
 }
 
 template<typename T> [[nodiscard]]
@@ -1728,7 +2007,7 @@ T evaluateCustomBinary(Token &numberTokenLeft, Token &operation, Token &numberTo
     params.emplace(op.m_argNames[1],oss.str());
     std::vector<Token> tokens=getTokens(globals::userOperations.find(operation.value())->second.m_def,false,true,params);
 
-    T result = calculation<T>(tokens, xValue,params);
+    T result = std::get<T>(calculation(tokens, xValue,params));
     globals::activeRecursions--;
     return result;
 }
@@ -1756,7 +2035,7 @@ T evaluateCustomUnary(Token &number, Token &operation, const T &xValue)
     params.emplace(op.m_argNames[0],oss.str());
     std::vector<Token> tokens=getTokens(globals::userOperations.find(operation.value())->second.m_def,false,true,params);
 
-    T result = calculation<T>(tokens, xValue,params);
+    T result = std::get<T>(calculation(tokens, xValue,params));
     globals::activeRecursions--;
     return result;
 }
@@ -1764,7 +2043,7 @@ T evaluateCustomUnary(Token &number, Token &operation, const T &xValue)
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<typename T>
-T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
     if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
     {
@@ -1819,8 +2098,27 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
             {
                 // std::cout<<tokens.at(i).value()<<"  |  Info: "<<static_cast<size_t>(tokens.at(i).opAttribs())<<"  |  Precedende: "<<tokens.at(i).precedence()<<std::endl;
 
-                auto handleOperators = [](std::vector<Token> &tokens, int &i, const T &xValue, size_t precedence, bool rightAssociate, const std::unordered_map<std::string, std::string> &fnCallParams)
+                auto handleOperators = [pass](std::vector<Token> &tokens, int &i, const T &xValue, size_t precedence, bool rightAssociate, const std::unordered_map<std::string, std::string> &fnCallParams)
                 {
+                    if((pass==MULTIPLICATION_IMPLICIT && globals::options.prioritizeImplicitMultiplication) || (pass==MULTIPLICATION && !globals::options.prioritizeImplicitMultiplication))
+                    {
+                        if(i>0 && tokens[i-1].category()==tokenCategory::NUMBER && tokens[i].category()==tokenCategory::NUMBER)
+                        {
+                            static Token mul("h*",tokenType::BINARYOP);
+                            T evaluatedBinary=evaluateBinary<T>(tokens.at(i-1), mul, tokens.at(i), xValue);
+                            tokens.at(i-1)=Token(evaluatedBinary);
+                            tokens.erase(tokens.begin()+i);
+                            i--;
+                        }
+                        if(i>0 && (tokens[i-1].category()==tokenCategory::NUMBER && tokens[i].category()==tokenCategory::LIST ||
+                                   tokens[i-1].category()==tokenCategory::LIST && tokens[i].category()==tokenCategory::NUMBER ||
+                                   tokens[i-1].category()==tokenCategory::LIST && tokens[i].category()==tokenCategory::LIST))
+                        {
+                            tokens.insert(tokens.begin()+i,{"*",tokenType::BINARYOP});
+                            i++;
+                            handleBinaryList(tokens,i,xValue,fnCallParams);
+                        }
+                    }
                     if (i>1 &&
                         tokens.at(i-1).opAttribs()==BINARY+(rightAssociate ? R_ASSOCIATIVE : L_ASSOCIATIVE) &&
                         precedence==tokens.at(i-1).precedence() && tokens.at(i-2).category()==tokenCategory::NUMBER && tokens.at(i).category()==tokenCategory::NUMBER)
@@ -1842,8 +2140,32 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
                         if(rightAssociate) i++;
                     }
 
-                };
 
+                    if (i>1 &&
+                        tokens.at(i-1).opAttribs()==BINARY+(rightAssociate ? R_ASSOCIATIVE : L_ASSOCIATIVE) &&
+                        precedence==tokens.at(i-1).precedence() &&
+                        (tokens.at(i-2).category()==tokenCategory::LIST && tokens.at(i).category()==tokenCategory::LIST ||
+                         tokens.at(i-2).category()==tokenCategory::NUMBER && tokens.at(i).category()==tokenCategory::LIST ||
+                         tokens.at(i-2).category()==tokenCategory::LIST && tokens.at(i).category()==tokenCategory::NUMBER))
+                    {
+                        handleBinaryList(tokens,i,xValue,fnCallParams);
+                    }
+                    if (i>0 &&
+                        tokens.at(i-1).opAttribs()==U_PREFIX+(rightAssociate ? R_ASSOCIATIVE : L_ASSOCIATIVE) &&
+                        precedence==tokens.at(i-1).precedence() && tokens.at(i).category()==tokenCategory::LIST)
+                    {
+                        handlePrefixUnaryList(tokens,i,xValue,fnCallParams);
+                        if(rightAssociate) i++;
+                    }
+                    if (i+1<tokens.size() &&
+                        tokens.at(i+1).opAttribs()==U_POSTFIX+(rightAssociate ? R_ASSOCIATIVE : L_ASSOCIATIVE) &&
+                        precedence==tokens.at(i+1).precedence() && tokens.at(i).category()==tokenCategory::LIST)
+                    {
+                        handlePostfixUnaryList(tokens,i,xValue,fnCallParams);
+                        if(rightAssociate) i++;
+                    }
+
+                };
 
                 if(pass!=SUBEXPRESSIONS) handleOperators(tokens,i,xValue,pass,false,fnCallParams);
                 if(i<0) continue;
@@ -1865,7 +2187,39 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
                 }
                 if(pass==SUBEXPRESSIONS)
                 {
-                    if(tokens.at(i).category()==tokenCategory::SUBEXPR)
+                    if(i>0 && tokens.at(i-1).category()==tokenCategory::LIST && tokens.at(i).type()==tokenType::LIST_INDEX)
+                    {
+                        T indexFlt{NAN};
+                        try
+                        {
+                            indexFlt=std::get<T>(calculation<T>(getTokens(tokens.at(i).value(),false,false,fnCallParams), xValue, fnCallParams));
+                        }
+                        catch(const std::bad_variant_access& ex)
+                        {
+                            return NAN;
+                        }
+                        if(indexFlt.real()>SIZE_MAX || indexFlt.real()<0 || indexFlt.real()!=indexFlt.real()) return NAN;
+                        auto index = static_cast<size_t>(indexFlt.real()-(globals::oneIndexing));
+
+                        if(globals::tempLists.contains(tokens[i-1].value()))
+                        {
+                            List list;
+                            globals::tempLists.cvisit(tokens[i-1].value(), [&](const auto& val){list=val.second;});
+                            // globals::tempLists.erase(tokens[i-1].value());
+                            if(index>=list.m_values.size()) return NAN;
+                            auto num = list.get<T>(index);
+                            tokens[i-1]=Token(num);
+                            tokens.erase(tokens.cbegin()+i);
+                        }
+                        else
+                        {
+                            if(index>=globals::userLists[tokens[i-1].value()].m_values.size()) return NAN;
+                            auto num = globals::userLists[tokens[i-1].value()].get<T>(index);
+                            tokens[i-1]=Token(num);
+                            tokens.erase(tokens.cbegin()+i);
+                        }
+                    }
+                    else if(tokens.at(i).category()==tokenCategory::SUBEXPR)
                     {
                         T evaluatedSubexpr{NAN};
                         globals::activeRecursions++;
@@ -1891,17 +2245,55 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
 
                         switch(tokens.at(i).type())
                         {
-                            case tokenType::SUBEXPR: evaluatedSubexpr=calculation<T>(getTokens(tokens.at(i).value(),false,false,fnCallParams), xValue, fnCallParams); break;
-                            case tokenType::ABS:     evaluatedSubexpr=evaluateAbs(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::SUBEXPR:
+                            {
+                                auto res = calculation(getTokens(tokens.at(i).value(),false,false,fnCallParams), xValue, fnCallParams);
+                                if(std::holds_alternative<List>(res))
+                                {
+                                    auto name = std::format("\\{}",globals::tempLists.size());
+                                    globals::tempLists.emplace(name,std::get<List>(res));
+                                    tokens[i]=Token(name,tokenType::LIST);
+                                    goto skipAssignment;
+                                }
+                                else evaluatedSubexpr=std::get<T>(res);
+                                break;
+                            }
+                            case tokenType::ABS:
+                            {
+                                auto res = evaluateAbs(tokens[i], xValue, fnCallParams);
+                                if(std::holds_alternative<Token>(res))
+                                {
+                                    tokens[i]=std::get<Token>(res);
+                                    goto skipAssignment;
+                                }
+                                else evaluatedSubexpr=std::get<T>(res);
+                                break;
+                            }
                             case tokenType::DIFF:    evaluatedSubexpr=evaluateDiff(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::MEAN:    evaluatedSubexpr=evaluateMean(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::MEDIAN:  evaluatedSubexpr=evaluateMedian(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::STDEVP:  evaluatedSubexpr=evaluateStdevp(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::MAX:     evaluatedSubexpr=evaluateMax(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::MIX:     evaluatedSubexpr=evaluateMix(tokens.at(i), xValue, fnCallParams); break;
-                            case tokenType::CUSTOMFN:evaluatedSubexpr=evaluateCustomFn(tokens.at(i),xValue, fnCallParams); break;
+                            case tokenType::CUSTOMFN:
+                            {
+                                auto res = evaluateCustomFn(tokens[i], xValue, fnCallParams);
+                                if(std::holds_alternative<Token>(res))
+                                {
+                                    tokens[i]=std::get<Token>(res);
+                                    goto skipAssignment;
+                                }
+                                else evaluatedSubexpr=std::get<T>(res);
+                                break;
+                            }
                             case tokenType::SABS:    evaluatedSubexpr=evaluateSabs(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::ATAN2:   evaluatedSubexpr=evaluateAtan2(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::ATAN2_SQUARED:
+                            {
+                                evaluatedSubexpr=evaluateAtan2(tokens.at(i), xValue, fnCallParams);
+                                evaluatedSubexpr*=evaluatedSubexpr;
+                                break;
+                            }
                             case tokenType::GCF:     evaluatedSubexpr=evaluateGcf(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::LCM:     evaluatedSubexpr=evaluateLcm(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::MIN:     evaluatedSubexpr=evaluateMin(tokens.at(i), xValue, fnCallParams); break;
@@ -1911,24 +2303,59 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
                             case tokenType::TRUNC:   evaluatedSubexpr=evaluateTrunc(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::ROOT:    evaluatedSubexpr=evaluateRoot(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::LOG:     evaluatedSubexpr=evaluateLog(tokens.at(i), xValue, fnCallParams); break;
-                            case tokenType::IF:      evaluatedSubexpr=evaluateIf(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::IF:
+                            {
+                                auto res = evaluateIf(tokens[i], xValue, fnCallParams);
+                                if(std::holds_alternative<Token>(res))
+                                {
+                                    tokens[i]=std::get<Token>(res);
+                                    goto skipAssignment;
+                                }
+                                else evaluatedSubexpr=std::get<T>(res);
+                                break;
+                            }
                             case tokenType::FROM_HEX:evaluatedSubexpr=evaluateFromHex<T>(tokens.at(i)); break;
                             case tokenType::FROM_BIN:evaluatedSubexpr=evaluateFromBin<T>(tokens.at(i)); break;
                             case tokenType::FROM_OCT:evaluatedSubexpr=evaluateFromOct<T>(tokens.at(i)); break;
-                            case tokenType::IN_RANGE:evaluatedSubexpr=evaluateInrange(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::IN_RANGE:evaluatedSubexpr=evaluateInRange(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::LIST_LENGTH: evaluatedSubexpr=evaluateLength<T>(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::LERP: evaluatedSubexpr=evaluateLerp(tokens[i], xValue, fnCallParams); break;
+                            case tokenType::SPLINE: evaluatedSubexpr=evaluateSpline(tokens[i], xValue, fnCallParams); break;
+                            case tokenType::LIST_FN: tokens[i]=evaluateListFn(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::REPEAT: tokens[i]=evaluateRepeat(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::SORT: tokens[i]=evaluateSort(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::SHUFFLE: tokens[i]=evaluateShuffle(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::UNIQUE: tokens[i]=evaluateUnique(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::FOREACH: tokens[i]=evaluateForeach(tokens[i],xValue,fnCallParams); goto skipAssignment;
                             default:{}
                         }
                         tokens.at(i)=Token(evaluatedSubexpr);
+                        skipAssignment:
                         globals::activeRecursions--;
                     }
                 }
             }
         }
         // if(globals::activeRecursions>0) globals::activeRecursions--;
-        if(tokens.size()==1 && tokens.at(0).number(xValue)==T(-0)) tokens.at(0)=Token(tokenType::NUMBER,"0");
-        if(tokens.size()==1 && tokens.at(0).type()==tokenType::VARIABLE) return xValue;
-        if(tokens.size()==1 && (tokens.at(0).type()==tokenType::NUMBER|| tokens.at(0).type()==tokenType::CONSTANT)) return tokens.at(0).number(xValue);
+        if(tokens.size()==1)
+        {
 
+            if( tokens.at(0).number(xValue)==T(-0)) tokens.at(0)=Token(tokenType::NUMBER,"0");
+            if( tokens.at(0).type()==tokenType::VARIABLE) return xValue;
+            if((tokens.at(0).type()==tokenType::NUMBER || tokens.at(0).type()==tokenType::CONSTANT)) return tokens.at(0).number(xValue);
+            if( tokens[0].type()==tokenType::LIST)
+            {
+                if(globals::userLists.contains(tokens[0].value())) return globals::userLists[tokens[0].value()];
+                List list;
+                if(globals::tempLists.contains(tokens[0].value()))
+                {
+                    globals::tempLists.cvisit(tokens[0].value(), [&](const auto& val){list=val.second;});
+                    // globals::tempLists.erase(tokens[0].value());
+                    return list;
+                }
+            }
+
+        }
 
         // if(globals::errorMessage=="" && !globals::passedCalculationsFile) globals::errorMessage+="Malformed expression\n";
         // globals::error=true;
@@ -1936,10 +2363,220 @@ T calculation(std::vector<Token> tokens, const T &xValue, const std::unordered_m
     return NAN;
 }
 
-template<typename T> [[nodiscard]]
-T evaluateAbs( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+//                                                                    List Functions
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-    return abs(calculation<T>(getTokens(arg.value()), xValue,fnCallParams));
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+    std::vector<std::string> list;
+    list.reserve(argVals.size());
+    for(const auto &val : argVals)
+    {
+        list.emplace_back(numToString(val));
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+
+
+}
+
+template <typename T> Token evaluateForeach( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    int nestingLevel{};
+    std::string currentToken;
+    std::string elementName;
+    std::string expression;
+    size_t offset{};
+    auto newParams = fnCallParams;
+    for(size_t i{}; i<arg.value().length() && nestingLevel>=0; i++)
+    {
+
+        if(arg.value().at(i)=='(') nestingLevel++;
+        else if(arg.value().at(i)==')') nestingLevel--;
+        if(nestingLevel<0) break;
+        if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
+        else
+        {
+            if(elementName.empty())
+            {
+                if(isValidName(currentToken))
+                {
+                    elementName=currentToken;
+                    currentToken.clear();
+                }
+            }
+            else
+            {
+                expression=currentToken;
+                offset=i+1;
+                break;
+            }
+        }
+
+
+    }
+    if(evaluateArgs(Token(arg.value().substr(offset),tokenType::INVALID), xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+    std::vector<std::string> list;
+    list.reserve(argVals.size());
+    for(const auto &val : argVals)
+    {
+        if(newParams.contains(elementName))
+        {
+            newParams[elementName]=numToString(val);
+        }
+        else newParams.emplace(elementName,numToString(val));
+        auto res = calculation<T>(getTokens(expression,false,false,newParams), xValue,newParams);
+
+        if(std::holds_alternative<T>(res))
+        {
+            list.emplace_back(numToString(std::get<T>(res)));
+        }
+        else list.emplace_back("nan");
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+}
+
+template <typename T> Token evaluateRepeat( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+    if(argVals.size()%2!=0) return {"invalid", tokenType::INVALID};
+    std::vector<std::string> list;
+    list.reserve(argVals.size());
+    for(size_t i{}; i+1<argVals.size(); i+=2)
+    {
+        const auto &val = argVals[i];
+        for(size_t j{}; j<argVals[i+1].real(); j++)
+        {
+            list.emplace_back(numToString(val));
+        }
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+
+
+}
+
+template <typename T> Token evaluateSort( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+    std::sort(argVals.begin(),argVals.end(),[](const T& a, const T& b){return a.real()<b.real();});
+    std::vector<std::string> list;
+    list.reserve(argVals.size());
+    for(const auto &val : argVals)
+    {
+        list.emplace_back(numToString(val));
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+}
+
+template <typename T> Token evaluateShuffle( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+    std::shuffle(argVals.begin(),argVals.end(),globals::randomMt);
+    std::vector<std::string> list;
+    list.reserve(argVals.size());
+    for(const auto &val : argVals)
+    {
+        list.emplace_back(numToString(val));
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+}
+
+template <typename T> Token evaluateUnique( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
+
+    // Bad and slow
+    std::vector<T> unique{};
+    if(argVals.size()>1)
+    {
+        unique.emplace_back(argVals[0]);
+        for(size_t i{1}; i<argVals.size(); i++)
+        {
+            bool isDup{};
+            for(size_t j{}; j<unique.size(); j++)
+            {
+                if(unique[j]==argVals[i]) isDup=true;
+            }
+            if(!isDup) unique.emplace_back(argVals[i]);
+        }
+    }
+    std::vector<std::string> list;
+    list.reserve(unique.size());
+    for(const auto &val : unique)
+    {
+        list.emplace_back(numToString(val));
+    }
+    auto name = std::format("\\{}",globals::tempLists.size());
+    globals::tempLists.emplace(name,list);
+    return {name,tokenType::LIST};
+}
+
+template<typename T> [[nodiscard]]
+std::variant<Token, T> evaluateAbs( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    auto res = calculation<T>(getTokens(arg.value()), xValue,fnCallParams);
+
+    if(std::holds_alternative<T>(res))
+    {
+        return abs(std::get<T>(res));
+    }
+    else
+    {
+        List list = std::get<List>(res);
+        for(size_t i{}; i<list.m_values.size(); i++)
+        {
+            auto &item = list.m_values[i];
+            T tmp = abs(list.get<T>(i));
+            item=numToString(tmp);
+        }
+        auto name = std::format("\\{}",globals::tempLists.size());
+        globals::tempLists.emplace(name,list);
+        return Token(name,tokenType::LIST);
+    }
+}
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+//                                                                (Mostly) Number Functions
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+void addArgVals(const std::string &currentToken, const T &xValue, std::vector<T>&argVals, const std::unordered_map<std::string, std::string> &fnCallParams, const size_t argsToEval)
+{
+    auto res = calculation<T>(getTokens(currentToken,false,false, fnCallParams), xValue, fnCallParams);
+    if(std::holds_alternative<List>(res))
+    {
+        List list = std::get<List>(res);
+        for(size_t i{}; i<list.m_values.size() && i<argsToEval; i++)
+        {
+            argVals.emplace_back(list.get<T>(i));
+        }
+    }
+    else if(std::holds_alternative<T>(res))
+    {
+        argVals.emplace_back(std::get<T>(res));
+    }
 }
 
 template <typename T> [[nodiscard]]
@@ -1948,26 +2585,51 @@ bool evaluateArgs( const Token &arg, const T &xValue, std::vector<T>&argVals, co
     if(globals::error) return true;
     std::string currentToken;
     int nestingLevel{};
+    std::string name;
     for(size_t i{}; i<arg.value().length() && nestingLevel>=0 && argVals.size()<argsToEval; i++)
     {
         if(globals::error) return true;
+
         if(arg.value().at(i)=='(') nestingLevel++;
         else if(arg.value().at(i)==')') nestingLevel--;
         if(nestingLevel<0) break;
         if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
         else
         {
-            argVals.emplace_back(calculation<T>(getTokens(currentToken,false,false, fnCallParams), xValue, fnCallParams));
+            if(!globals::userLists.contains(currentToken))
+                addArgVals(currentToken, xValue, argVals, fnCallParams, argsToEval);
+            else for(size_t i{}; i<globals::userLists[currentToken].m_values.size(); i++)
+            {
+                T num = globals::userLists[currentToken].get<T>(i);
+                argVals.emplace_back(num);
+            }
             currentToken.clear();
         }
     }
     if(!currentToken.empty())
     {
-        argVals.emplace_back(calculation<T>(getTokens(currentToken,false,false, fnCallParams), xValue, fnCallParams));
+        if(!globals::userLists.contains(currentToken))
+            addArgVals(currentToken, xValue, argVals, fnCallParams, argsToEval);
+        else for(size_t i{}; i<globals::userLists[currentToken].m_values.size(); i++)
+        {
+            T num = globals::userLists[currentToken].get<T>(i);
+            argVals.emplace_back(num);
+        }
     }
     if(globals::error) return true;
     return false;
-}////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+}
+
+template <typename T>
+T evaluateLength( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return NAN;
+
+    return argVals.size();
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline char8_t hexDigitToDecimal(char c)
 {
@@ -2070,6 +2732,54 @@ T evaluateFromOct( const Token &arg)
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T> [[nodiscard]]
+T evaluateSpline( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return NAN;
+    if(argVals.size()>0 && argVals[0].real()>=0)
+    {
+        // argvals[0] is used for what progress along a given spline to return.
+        argVals[0].imag(0);
+        auto splineNum = static_cast<size_t>(argVals[0].real())*3;
+        const T prog=argVals[0]-T(floor(argVals[0].real()),floor(argVals[0].imag()));
+        if(splineNum+4<argVals.size())
+        {
+            // Cubic Bézier curve.
+            return pow(T(1, 0) - prog, 3) * argVals[splineNum + 1] + T(3, 0) * pow(T(1, 0) - prog, 2) * prog * argVals[splineNum + 2] +
+                   T(3, 0) * (T(1, 0) - prog) * pow(prog, 2) * argVals[splineNum + 3] + pow(prog, 3) * argVals[splineNum + 4];
+        }
+    }
+    return NAN;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+template <typename T> [[nodiscard]]
+T evaluateLerp( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+{
+    T result{};
+    std::vector<T> argVals;
+    if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return NAN;
+    if(argVals.size()>0 && argVals[0].real()>=0)
+    {
+        auto i = static_cast<size_t>(argVals[0].real());
+        auto floorI = T(floor(argVals[0].real()),floor(argVals[0].imag()));
+        auto ceilI = T(ceil(argVals[0].real()),ceil(argVals[0].imag()));
+        if(floorI.real()==argVals[0] && i+1<argVals.size())
+        {
+            return argVals[i+1];
+        }
+        if(i+2<argVals.size())
+        {
+            return argVals[i+1]+(argVals[i+2]-argVals[i+1])*((argVals[0]-floorI))/(ceilI-floorI);
+        }
+    }
+    return NAN;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+template <typename T> [[nodiscard]]
 T evaluateMean( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
     T result{};
@@ -2094,7 +2804,7 @@ T evaluateMedian( const Token &arg, const T &xValue, const std::unordered_map<st
         std::vector<T> argVals;
         if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return NAN;
 
-        std::sort(argVals.begin(), argVals.end(), [](T a, T b){return a.real()<b.real();});
+        std::sort(argVals.begin(), argVals.end(), [](const T& a, const T& b){return a.real()<b.real();});
 
         if(argVals.size()%2!=0) return argVals.at(argVals.size()/2);
         else return (argVals.at(argVals.size()/2-1)+argVals.at(argVals.size()/2))/T(2);
@@ -2112,7 +2822,7 @@ T evaluateStdevp( const Token &arg, const T &xValue, const std::unordered_map<st
         std::vector<T> argVals;
         if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return NAN;
 
-        std::sort(argVals.begin()+1, argVals.end(), [](T a, T b){return a.real()<b.real();});
+        std::sort(argVals.begin()+1, argVals.end(), [](const T& a, const T& b){return a.real()<b.real();});
 
         if(argVals.size()<2)
         {
@@ -2247,7 +2957,7 @@ T evaluateRndint( const Token &arg, const T &xValue, const std::unordered_map<st
 
         if(argVals.size()==1) return argVals.at(0).real();
 
-        if(argVals.at(0).real()!=argVals.at(0).real() || argVals.at(1).real()!=argVals.at(1).real()) return NAN; // Check forNAN
+        if(argVals.at(0).real()!=argVals.at(0).real() || argVals.at(1).real()!=argVals.at(1).real()) return NAN;
 
         if(argVals.at(0).real()>argVals.at(1).real()) std::swap(argVals.at(0), argVals.at(1));
 
@@ -2305,16 +3015,28 @@ T evaluateDiff( const Token &arg, const T &xValue, const std::unordered_map<std:
             if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
             else
             {
-                argVals.emplace_back(calculation<T>(getTokens(currentToken), xValue+diffStepSize, fnCallParams));
-                argVals.emplace_back(calculation<T>(getTokens(currentToken), xValue-diffStepSize, fnCallParams));
+                auto res1 = calculation<T>(getTokens(currentToken), xValue+diffStepSize, fnCallParams);
+                auto res2 = calculation<T>(getTokens(currentToken), xValue-diffStepSize, fnCallParams);
+                if(std::holds_alternative<T>(res1) && std::holds_alternative<T>(res2))
+                {
+                    argVals.emplace_back(std::get<T>(res1));
+                    argVals.emplace_back(std::get<T>(res2));
+                }
+                else return NAN;
                 currentToken.clear();
                 break;
             }
         }
         if(!currentToken.empty())
         {
-            argVals.emplace_back(calculation<T>(getTokens(currentToken), xValue+diffStepSize, fnCallParams));
-            argVals.emplace_back(calculation<T>(getTokens(currentToken), xValue-diffStepSize, fnCallParams));
+            auto res1 = calculation<T>(getTokens(currentToken), xValue+diffStepSize, fnCallParams);
+            auto res2 = calculation<T>(getTokens(currentToken), xValue-diffStepSize, fnCallParams);
+            if(std::holds_alternative<T>(res1) && std::holds_alternative<T>(res2))
+            {
+                argVals.emplace_back(std::get<T>(res1));
+                argVals.emplace_back(std::get<T>(res2));
+            }
+            else return NAN;
             currentToken.clear();
         }
         return (argVals.at(0)-argVals.at(1))/(diffStepSize.real()*T(2));
@@ -2336,7 +3058,7 @@ T evaluateMin( const Token &arg, const T &xValue, const std::unordered_map<std::
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
-T evaluateInrange( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+T evaluateInRange( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
     std::vector<T> argVals;
 
@@ -2391,8 +3113,8 @@ T evaluateSabs( const Token &arg, const T &xValue, const std::unordered_map<std:
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <typename T> [[nodiscard]]
-T evaluateIf( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+template<typename T> [[nodiscard]]
+std::variant<Token, T> evaluateIf( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
     if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
     {
@@ -2419,13 +3141,41 @@ T evaluateIf( const Token &arg, const T &xValue, const std::unordered_map<std::s
             args.emplace_back(currentToken);
         }
         if(args.size()<2) return NAN;
-        if(calculation<T>(getTokens(args.at(0),false,false, fnCallParams), xValue, fnCallParams).real())
+        auto res = calculation<T>(getTokens(args.at(0),false,false, fnCallParams), xValue,fnCallParams);
+
+
+        if(std::get<T>(res).real())
         {
-            return calculation<T>(getTokens(args.at(1),false,false, fnCallParams), xValue, fnCallParams);
+            auto res = calculation<T>(getTokens(args.at(1),false,false, fnCallParams), xValue, fnCallParams);
+            if(std::holds_alternative<T>(res))
+            {
+                return std::get<T>(res);
+            }
+            else
+            {
+                List list = std::get<List>(res);
+                auto name = std::format("\\{}",globals::tempLists.size());
+                globals::tempLists.emplace(name,list);
+                return Token(name,tokenType::LIST);
+            }
         }
         else
         {
-            if(args.size()>2) return calculation<T>(getTokens(args.at(2),false,false, fnCallParams), xValue, fnCallParams);
+            if(args.size()>2)
+            {
+                auto res = calculation<T>(getTokens(args.at(2),false,false, fnCallParams), xValue, fnCallParams);
+                if(std::holds_alternative<T>(res))
+                {
+                    return std::get<T>(res);
+                }
+                else
+                {
+                    List list = std::get<List>(res);
+                    auto name = std::format("\\{}",globals::tempLists.size());
+                    globals::tempLists.emplace(name,list);
+                    return Token(name,tokenType::LIST);
+                }
+            }
             else return NAN;
         }
     }
@@ -2487,7 +3237,6 @@ T evaluateRoot( const Token &arg, const T &xValue, const std::unordered_map<std:
     if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
     {
         std::vector<T> argVals;
-        std::string currentToken;
         if(evaluateArgs(arg, xValue, argVals, fnCallParams,2)) return NAN;
 
         if(argVals.size()==1) return sqrt(argVals.at(0)); // Default: sqrt()
@@ -2513,7 +3262,9 @@ T evaluateLog( const Token &arg, const T &xValue, const std::unordered_map<std::
     else return T();
 }
 
-template <typename T> [[nodiscard]] T evaluateCustomFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+
+template<typename T> [[nodiscard]]
+std::variant<Token, T> evaluateCustomFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
     if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
     {
@@ -2568,7 +3319,20 @@ template <typename T> [[nodiscard]] T evaluateCustomFn( const Token &arg, const 
 
         std::vector<Token> tokens=getTokens(globals::userFunctions.find(arg.value().substr(0,offset))->second.definition,false,true,paramVariables);
         if(argVals.size()>=fn.argc)
-            return calculation<T>(tokens, xValue,paramVariables);
+        {
+            auto res = calculation<T>(tokens, xValue, paramVariables);
+            if(std::holds_alternative<T>(res))
+            {
+                return std::get<T>(res);
+            }
+            else
+            {
+                List list = std::get<List>(res);
+                auto name = std::format("\\{}",globals::tempLists.size());
+                globals::tempLists.emplace(name,list);
+                return Token(name,tokenType::LIST);
+            }
+        }
         else return NAN;
 
     }
@@ -2589,7 +3353,7 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
     using enum idToOp;
     idToOp id=globals::opToID.find(operation.value())->second;
 
-    // #error "Fix all the .real() where they're not sensible
+    #warning Remove all the .real() and .imag() where possible
     if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
         switch(id) // This goes against every principle.
         {
@@ -2615,7 +3379,7 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
             }
             case NCK:
             {
-                if(x.real()>=y.real()) return (tgamma(x.real()+1)/tgamma(x.real()-y.real()+1));
+                if(x.real() >= y.real()) return (tgamma(x.real() + 1) / (tgamma(y.real())*tgamma(x.real() - y.real() + 1)));
                 else return NAN;
             }
 
@@ -2627,11 +3391,22 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
             case GREATER_EQ: return x.real()>=y.real();
             case LESS_EQ: return x.real()<=y.real();
 
-            case SHIFT_LEFT: return T(static_cast<intType>(x.real())<<static_cast<intType>(y.real()), static_cast<intType>(x.imag())<<static_cast<intType>(y.imag())); break;
-            case SHIFT_RIGHT: return T(static_cast<intType>(x.real())>>static_cast<intType>(y.real()), static_cast<intType>(x.imag())>>static_cast<intType>(y.imag())); break;
-            case BITWISE_AND: return T(static_cast<intType>(x.real())&static_cast<intType>(y.real()),static_cast<intType>(x.imag())&(static_cast<intType>(y.imag()))); break;
-            case BITWISE_OR: return T(static_cast<intType>(x.real())|static_cast<intType>(y.real()),static_cast<intType>(x.imag())|(static_cast<intType>(y.imag()))); break;
-            case BITWISE_XOR: return T(static_cast<intType>(x.real())^static_cast<intType>(y.real()),static_cast<intType>(x.imag())^(static_cast<intType>(y.imag()))); break;
+            case SHIFT_LEFT:
+            if(x.real()==x.real() && y.real()==y.real() && x.imag()==x.imag() && y.imag()==y.imag())
+                return T(static_cast<intType>(x.real())<<static_cast<intType>(y.real()), static_cast<intType>(x.imag())<<static_cast<intType>(y.imag())); break;
+            case SHIFT_RIGHT:
+            if(x.real()==x.real() && y.real()==y.real() && x.imag()==x.imag() && y.imag()==y.imag())
+                return T(static_cast<intType>(x.real())>>static_cast<intType>(y.real()), static_cast<intType>(x.imag())>>static_cast<intType>(y.imag())); break;
+            case BITWISE_AND:
+            if(x.real()==x.real() && y.real()==y.real() && x.imag()==x.imag() && y.imag()==y.imag())
+                return T(static_cast<intType>(x.real())&static_cast<intType>(y.real()),static_cast<intType>(x.imag())&(static_cast<intType>(y.imag()))); break;
+            case BITWISE_OR:
+            if(x.real()==x.real() && y.real()==y.real() && x.imag()==x.imag() && y.imag()==y.imag())
+                return T(static_cast<intType>(x.real())|static_cast<intType>(y.real()),static_cast<intType>(x.imag())|(static_cast<intType>(y.imag()))); break;
+
+            case BITWISE_XOR:
+            if(x.real()==x.real() && y.real()==y.real() && x.imag()==x.imag() && y.imag()==y.imag())
+                return T(static_cast<intType>(x.real())^static_cast<intType>(y.real()),static_cast<intType>(x.imag())^(static_cast<intType>(y.imag()))); break;
             case SPACESHIP:
             {
                 T result{};
@@ -2652,6 +3427,53 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
     return NAN;
 }
 
+
+template<typename T>
+Token evaluateBinaryList(Token &listLeft, Token &operation, Token &listRight, const T &xValue)
+{
+
+    if(globals::error) return {};
+    List xs{getListFromToken(listLeft)};
+    List ys{getListFromToken(listRight)};
+
+    List res;
+    T y;
+    T x;
+    res.m_values.reserve(fmin(xs.m_values.size(), ys.m_values.size()));
+    for(size_t i{}; i < xs.m_values.size() && i < ys.m_values.size(); i++)
+    {
+        y = ys.get<T>(i);
+        x = xs.get<T>(i);
+        Token xTok{x};
+        Token yTok{y};
+        res.m_values.emplace_back(numToString(evaluateBinary(xTok, operation, yTok, xValue)));
+    }
+    auto name = std::format("\\{}", globals::tempLists.size());
+    globals::tempLists.emplace(name, res);
+    return {name, tokenType::LIST};
+}
+
+template<typename T>
+Token evaluateUnaryList(Token &listLeft, Token &operation, const T &xValue)
+{
+
+    if(globals::error) return {};
+    List xs{getListFromToken(listLeft)};
+
+    List res;
+    T x;
+    res.m_values.reserve(xs.m_values.size());
+    for(size_t i{}; i < xs.m_values.size(); i++)
+    {
+        x = xs.get<T>(i);
+        Token xTok{x};
+        res.m_values.emplace_back(numToString(evaluateUnary(xTok, operation, xValue)));
+    }
+    auto name = std::format("\\{}", globals::tempLists.size());
+    globals::tempLists.emplace(name, res);
+    return {name, tokenType::LIST};
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template<typename T>
 T evaluateUnary(Token &numberToken, Token &operation, const T &xValue)
@@ -2667,9 +3489,12 @@ T evaluateUnary(Token &numberToken, Token &operation, const T &xValue)
         switch(id) // :horror:
         {
             case NOT: return !x.real();
-            case BITWISE_NOT: return ~static_cast<intType>(x.real());
+            case BITWISE_NOT: if(x.real()==x.real()) return ~static_cast<intType>(x.real());
             // case BITWISE_NOT: return T(~static_cast<intType>(x.real()),(~static_cast<intType>(x.imag())));
-            case FACTORIAL: return tgamma(x.real()+1);
+            case FACTORIAL:
+            {
+                return tgamma(x.real()+1);
+            }
             case MINUS: return -x;
             case DOUBLE_FACTORIAL:
             {
@@ -2769,14 +3594,28 @@ T evaluateUnary(Token &numberToken, Token &operation, const T &xValue)
             case ROUND: return round(x.real());
             case SAT: return (1+abs(x)-abs(x-T(1)))/2;
             case RELU: return (x+abs(x))/T(2);
+            case GELU:
+            {
+                if constexpr(std::is_same_v<T,cpp_complex<maxPrecision>>)
+                {
+                    return .5*x*(T(1)+tanh(sqrt(T(2)/boost::math::constants::pi<cpp_bin_float_100>())*(x+T(.044715)*pow(x,3))));
+                }
+                else return .5*x*(T(1)+tanh(sqrt(2/boost::math::constants::pi<graphNumType>())*(x+T(.044715)*pow(x,3))));
+            }
             case SSTEP:
             {
                 if(x.real()>1) return 1;
                 else if(x.real()<0) return 0;
                 return pow(x,2)*(T(3)-T(2)*x);
             }
-            case LGAMMA: return lgamma(x.real());
-            case GAMMA: return tgamma(x.real());
+            case LGAMMA:
+            {
+                return lgamma(x.real());
+            }
+            case GAMMA:
+            {
+                return tgamma(x.real());
+            }
 
 
             case SIN_SQUARED: return pow(sin(x),2);
@@ -2877,13 +3716,13 @@ inline bool isRealNumber(const std::string &input, bool disallowSpecials)
             if(i==input.length()-1) return false;
             if(eCount)
             {
-                if(!globals::passedCalculationsFile) globals::errorMessage+="Number \""+input+"\" can only have an integer exponent\n";
+                if(!globals::reportErrors) globals::errorMessage+="Number \""+input+"\" can only have an integer exponent\n";
                 globals::error=true;
                 return false;
             }
             if(dotCount>1)
             {
-                if(!globals::passedCalculationsFile) globals::errorMessage+="Number \""+input+"\" has multiple decimal points\n";
+                if(!globals::reportErrors) globals::errorMessage+="Number \""+input+"\" has multiple decimal points\n";
                 globals::error=true;
                 return false;
             }
@@ -2967,11 +3806,10 @@ inline Frac decimalToFraction(cpp_complex<maxPrecision> numerator, size_t precis
 
     if(negative) numerator=-numerator;
 
-    return Frac(static_cast<graphNumType>(numerator),static_cast<graphNumType>(denominator));
+    return {static_cast<float>(numerator),static_cast<float>(denominator)};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-inline bool isValidName(std::string &name, bool modifyName=false);
 
 
 inline bool isValidName(std::string &name, bool modifyName)
@@ -2987,7 +3825,7 @@ inline bool isValidName(std::string &name, bool modifyName)
     {
         char c=name.at(i);
         if(!std::isdigit(c)) allDigits=false;
-        if((c=='\t' || c=='\n' || c=='\\' || c=='(' || c==')' || c=='\'' || c=='#') || c<=' ' || i>=MAX_KEYWORD_LENGTH)
+        if(globals::bannedNameChars.contains(c) || i>=MAX_KEYWORD_LENGTH)
         {
             if(!modifyName) return false;
             name.erase(i--,1);
@@ -3016,6 +3854,7 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
 {
     if(num=="Not a Number" || num=="nan")
     {
+        num = "nan";
         return;
     }
     if(num.find(decimalSymbol)==std::string::npos && num.find(',')==std::string::npos)
@@ -3077,14 +3916,14 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
             num.erase(0,num.find(','));
             if(curr.find("Not a Number")!=std::string::npos || curr.find("nan")!=std::string::npos)
             {
-                result+="Not a Number";
+                result+="nan";
                 if(i==0) result+=",";
                 continue;
             }
 
             if(curr.find("inf")!=std::string::npos || curr.find("∞")!=std::string::npos)
             {
-                result+="∞";
+                result+="inf";
                 if(i==0) result+=",";
                 continue;
             }
@@ -3128,7 +3967,7 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
                     {
                         if(curr.find("e")<i) break;
                         if(i==1 && curr.at(0)=='-') continue;
-                        if(j%4==0 && std::isdigit(num[i]))
+                        if(j%4==0 && std::isdigit(curr[i]))
                         {
                             curr.insert(i,separator);
                             i+=separator.length()-1;
@@ -3146,7 +3985,7 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
     }
 }
 
-[[nodiscard]] inline std::string formatNumber(std::string result, const Options &options, bool noFractions, const bool noConstants)
+[[nodiscard]] inline std::string formatNumber(std::string result, const Options &options, bool noFractions, const bool noConstants, const int decimalPrecision)
 {
     size_t leadingSpaces{};
     size_t trailingSpaces{};
@@ -3181,11 +4020,6 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
         result=globals::valueToConstant.find(resultAsOSStream.str())->second;
         isKnownConstant=true;
     }
-    else if(!noConstants && options.prettyPrinting && result.length()<20 && globals::valueToConstantLenient.find(resultAsOSStream.str())!=globals::valueToConstantLenient.end())
-    {
-        result=globals::valueToConstantLenient.find(resultAsOSStream.str())->second;
-        isKnownConstant=true;
-    }
     if(result.at(0)=='-')
     {
 
@@ -3207,12 +4041,6 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
             result.insert(0,"-");
             isKnownConstant=true;
         }
-        else if(!noConstants && options.prettyPrinting && resultAsOSStream.str().length()>1 && result.length()<20 && globals::valueToConstantLenient.find(resultAsOSStream.str().substr(1))!=globals::valueToConstantLenient.end())
-        {
-            result=globals::valueToConstantLenient.find(resultAsOSStream.str().substr(1))->second;
-            result.insert(0,"-");
-            isKnownConstant=true;
-        }
     }
 
     // Check for fractions
@@ -3230,7 +4058,7 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
 
         // Just try a couple times
         for(size_t i{10};
-            (frac.numer==INFINITY || abs(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(),false,true), NAN)-static_cast<cpp_complex<maxPrecision>>(currentResult)).real()>=cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real()) &&
+            (frac.numer==INFINITY || abs(std::get<cpp_complex<maxPrecision>>(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(),false,true), NAN))-static_cast<cpp_complex<maxPrecision>>(currentResult)).real()>=cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real()) &&
             i<=20; i++)
         {
             frac=decimalToFraction(static_cast<cpp_complex<maxPrecision>>(currentResult),i);
@@ -3240,11 +4068,25 @@ inline void addSeparatorAroundDigitGroups(std::string &num, char decimalSymbol, 
 
         if( frac.denom!=1 &&
             abs(frac.numer)!=INFINITY &&
-            abs(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(),false,true), NAN)-static_cast<cpp_complex<maxPrecision>>(currentResult).real())<cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real() )
+            abs(std::get<cpp_complex<maxPrecision>>(calculation<cpp_complex<maxPrecision>>(getTokens(resultAsOSStream.str(),false,true), NAN))-static_cast<cpp_complex<maxPrecision>>(currentResult).real())<cpp_complex<maxPrecision>(0.000000000000000000000000000000001).real() )
         {
             isFraction=true;
             result=resultAsOSStream.str();
         }
+    }
+
+    // Round
+    if(decimalPrecision != maxPrecision && !isKnownConstant && !isFraction)
+    {
+        std::ostringstream oss;
+        oss.precision(maxPrecision);
+        oss << evaluateRound<cpp_complex<maxPrecision>>(Token(std::string("round((" + result + "),(" +
+                                                                            std::to_string(decimalPrecision) + ',' +
+                                                                            std::to_string(decimalPrecision) + ')'),
+                                                                tokenType::ROUND),
+                                                        NAN, std::unordered_map<std::string, std::string>());
+        resultAsOSStream.str("");
+        result = oss.str();
     }
     if(!isKnownConstant && options.prettyPrinting && !isFraction && result.find('e')==std::string::npos)
     {
@@ -3310,6 +4152,7 @@ inline T round(T num, size_t digits)
     return num-remainder(num,1/pow(10,digits));
 }
 
+// Lowk this thing is super outdated
 /*
 3+(pi/root(2+4,10-2))-25x
 
