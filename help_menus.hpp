@@ -85,21 +85,31 @@ inline void listMenu(lessetB::CustomSymbols &ctx, const lessetB::Options &option
                         ImGui::SameLine();
                         if(list.second.m_values.size()>0)
                         {
+                            static bool isVector{};
                             bool clear{};
                             if(ImGui::Button("×",ImVec2(ROW_HEIGHT, ROW_HEIGHT))) clear=true;
                             ImGui::SetItemTooltip("Clear the list.");
                             ImGui::SameLine();
                             ImGui::Text("%zu Element%s",list.second.m_values.size(),list.second.m_values.size()!=1 ? "s" : "");
+                            ImGui::SameLine();
+                            if(ImGui::Button(isVector ? "Vector" : "List", ImVec2(70,ROW_HEIGHT)))
+                            {
+                                isVector=!isVector;
+                                if(list.second.type()==lessetB::tokenType::VECTOR) list.second.m_type=lessetB::tokenType::LIST;
+                                else if(list.second.type()==lessetB::tokenType::LIST) list.second.m_type=lessetB::tokenType::VECTOR;
+                            }
                             if(clear)list.second.m_values.clear();
                         }
-                        else if(ImGui::Button("×",ImVec2(ROW_HEIGHT, ROW_HEIGHT)))
+                        else
                         {
-                            ctx.m_lists.erase(list.first);
-                            ImGui::EndMenu();
-                            break;
+                            if(ImGui::Button("×",ImVec2(ROW_HEIGHT, ROW_HEIGHT)))
+                            {
+                                ctx.m_lists.erase(list.first);
+                                ImGui::EndMenu();
+                                break;
+                            }
+                            ImGui::SetItemTooltip("Erase the list.");
                         }
-                        ImGui::SetItemTooltip("Erase the list.");
-                        static std::vector<std::string> equations;
                         if(ImGui::BeginMenu("Expression"))
                         {
                             static std::array<float,3> minMaxStep{0,5,1};
@@ -114,19 +124,17 @@ inline void listMenu(lessetB::CustomSymbols &ctx, const lessetB::Options &option
                             {
                                 boost::multiprecision::cpp_complex<lessetB::maxPrecision> current=minMaxStep[0];
                                 size_t oldSize{list.second.m_values.size()};
-                                lessetB::setupContext(options, ctx,false);
-                                list.second.m_values.clear();
-                                list.second.m_values.shrink_to_fit();
                                 lessetB::setupContext(options, ctx, false);
                                 auto tokens = lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(sequenceEquation)));
                                 auto res = lessetB::calculation(tokens, current);
-                                equations.clear();
                                 if(std::holds_alternative<lessetB::List>(res))
                                 {
                                     list.second=std::get<lessetB::List>(res);
                                 }
                                 else
                                 {
+                                    list.second.m_values.clear();
+                                    list.second.m_values.shrink_to_fit();
                                     list.second.m_values.reserve(ceil((minMaxStep[1]-minMaxStep[0])/minMaxStep[2]));
                                     while (current.real()<=minMaxStep[1])
                                     {
@@ -145,26 +153,34 @@ inline void listMenu(lessetB::CustomSymbols &ctx, const lessetB::Options &option
                         }
                         ImGui::Separator();
 
-                        equations.resize(list.second.m_values.size());
                         for(size_t i{}; i<list.second.m_values.size(); i++)
                         {
                             // graphNum asDbl{list.second.get<graphNum>(i)};
                             // float real = asDbl.real();
                             // float imag = asDbl.imag();
                             auto asNum = list.second.get<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(i);
-                            std::string old = equations[i];
-                            // if(equations[i].empty())
+                            static std::string equation;
+                            std::string old = equation;
                             size_t extraWidth = floor(log10(fmax(static_cast<double>(list.second.m_values.size())-1,1)))*10;
                             if(ImGui::Button(std::string("["+std::to_string(i+lessetB::globals::oneIndexing)+"]").c_str(),ImVec2(ROW_HEIGHT+extraWidth, ROW_HEIGHT))) list.second.m_values.erase(list.second.m_values.begin()+i);
                             ImGui::SetItemTooltip("Erase this element.");
                             ImGui::SameLine();
                             ImGui::SetNextItemWidth(180);
-                            if(ImGui::InputText(("##"+list.first+std::to_string(i)).c_str(),&equations[i]))
+
+                            equation = lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options, false, false,
+                                                             lessetB::globals::decimalPrecision) +
+                                       ((asNum.imag() > 0 || asNum.imag() != asNum.imag()) ? "+" : "") +
+                                       ((asNum.imag() != 0) ? lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options, false, false,
+                                                                                    lessetB::globals::decimalPrecision) +
+                                                                  "*i"
+                                                            : "");
+                            if(g_formatInput) formatInput(equation, ctx, g_formatterFlags);
+                            if(ImGui::InputText(("##"+list.first+std::to_string(i)).c_str(),&equation))
                             {
-                                if(g_formatInput) formatInput(equations[i], ctx,g_formatterFlags);
-                                if(!equations[i].empty())
+                                if(g_formatInput) formatInput(equation, ctx,g_formatterFlags);
+                                if(!equation.empty())
                                 {
-                                    auto tokens = lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(equations[i])));
+                                    auto tokens = lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(equation)));
                                     auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(tokens, NAN);
                                     if(std::holds_alternative<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(res))
                                     {
@@ -173,14 +189,18 @@ inline void listMenu(lessetB::CustomSymbols &ctx, const lessetB::Options &option
                                         else list.second.m_values[i]=num.str(lessetB::maxPrecision);
                                     }
                                 }
-                                else equations[i]=old;
-                                equations[i]=lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+((asNum.imag()>=0 || asNum.imag()!=asNum.imag()) ? "+" : "")+lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+"*i";
-                                if(g_formatInput) formatInput(equations[i], ctx, g_formatterFlags);
+                                else equation=old;
                             }
-                            if(equations[i].empty())
+                            if(equation.empty())
                             {
-                                equations[i]=lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+((asNum.imag()>=0 || asNum.imag()!=asNum.imag()) ? "+" : "")+lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options,false,false,lessetB::globals::decimalPrecision)+"*i";
-                                if(g_formatInput) formatInput(equations[i], ctx, g_formatterFlags);
+                                equation = lessetB::formatNumber(asNum.real().str(lessetB::maxPrecision), options, false, false,
+                                                                 lessetB::globals::decimalPrecision) +
+                                           ((asNum.imag() > 0 || asNum.imag() != asNum.imag()) ? "+" : "") +
+                                           ((asNum.imag() != 0) ? lessetB::formatNumber(asNum.imag().str(lessetB::maxPrecision), options, false,
+                                                                                        false, lessetB::globals::decimalPrecision) +
+                                                                      "*i"
+                                                                : "");
+                                if(g_formatInput) formatInput(equation, ctx, g_formatterFlags);
                             }
                             // ImGui::SameLine();
                             // ImGui::Text("+");
@@ -359,10 +379,6 @@ inline void displayCalculusHelpMenu(std::string &equation)
     if(ImGui::MenuItem("diff()")) equation.append("diff(ex)");
     ImGui::SetItemTooltip("Approximates a derivative. Takes one argument.");
 
-    // if(ImGui::MenuItem("sum()")) equation.append("sum(ex, min, max)");
-    // ImGui::SetItemTooltip("Like Σ. Argument 1 is an expression (which may contain n), Argument 2 is minimum n, Argument 3 is maximum n\nWarning:
-    // this function is comically slow.");
-
     if(ImGui::MenuItem("lgamma")) equation.append("lgamma");
     ImGui::SetItemTooltip("Logarithm of gamma.");
 
@@ -467,16 +483,22 @@ inline void displayComplexHelpMenu(std::string &equation)
     if(ImGui::MenuItem("norm")) equation.append("norm");
     ImGui::SetItemTooltip("Squares real and imaginary parts.");
 
+    if(ImGui::MenuItem("swap")) equation.append("swap");
+    ImGui::SetItemTooltip("Swaps real and imaginary parts.");
+
     ImGui::EndMenu();
 }
 
 inline void displayListHelpMenu(std::string &equation)
 {
     if(ImGui::MenuItem("list()")) equation.append("list()");
-    ImGui::SetItemTooltip("Returns a list from its arguments. You can use this to combine lists.");
+    ImGui::SetItemTooltip("Returns a list from its arguments.");
 
-    if(ImGui::MenuItem("length()")) equation.append("length(list)");
-    ImGui::SetItemTooltip("Returns the length of a list.");
+    if(ImGui::MenuItem("vec()")) equation.append("vec()");
+    ImGui::SetItemTooltip("Returns a vector from its arguments. Equivalent to lists if no special behavior is involved (like cross product).");
+
+    if(ImGui::MenuItem("size()")) equation.append("size()");
+    ImGui::SetItemTooltip("Returns the size of a list/vector.");
 
     if(ImGui::MenuItem("repeat()")) equation.append("repeat()");
     ImGui::SetItemTooltip("Returns a list. For each pair of arguments, the first is repeated second times.\nExample: repeat(3, 2, 1, 4) = list(3, 3, 1, 1, 1, 1)");
@@ -509,6 +531,9 @@ inline void displayMiscellaneousHelpMenu(std::string &equation)
 
     if(ImGui::MenuItem("rndsel()")) equation.append("rndsel()");
     ImGui::SetItemTooltip("Evaluates all inputs and returns a random one, takes multiple arguments.");
+
+    if(ImGui::MenuItem("typeof")) equation.append("typeof");
+    ImGui::SetItemTooltip("Returns type of input. (Number: 0, List: 1, Vector: 2)");
 
     if(ImGui::MenuItem("fromHex()")) equation.append("fromHex()");
     ImGui::SetItemTooltip("Turns a hexadecimal number into decimal (as an unsigned integer).");

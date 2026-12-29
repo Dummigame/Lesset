@@ -44,6 +44,7 @@ namespace globals
 
         {"+",    lessetB::tokenType::BINARYOP},
         {"*",    lessetB::tokenType::BINARYOP},
+        {"crossP",    lessetB::tokenType::BINARYOP},
         {"/",    lessetB::tokenType::BINARYOP},
         {"//",    lessetB::tokenType::BINARYOP},
         {":",    lessetB::tokenType::BINARYOP},
@@ -216,7 +217,13 @@ namespace globals
         {"asech^2", lessetB::tokenType::FUNCTION},
         {"acsch^2", lessetB::tokenType::FUNCTION}, //aschhschhshuhuschush^2
         {"acoth^2", lessetB::tokenType::FUNCTION},
+        {"swap", lessetB::tokenType::FUNCTION},
+        {"typeof", lessetB::tokenType::FUNCTION},
 
+
+        // Not used as regular symbols
+        {"langle" , lessetB::tokenType::INVALID},
+        {"rangle" , lessetB::tokenType::INVALID},
     };
 
     const std::unordered_map<std::string, lessetB::tokenType> multiArgFunctions
@@ -248,7 +255,7 @@ namespace globals
         {"if", lessetB::tokenType::IF},
         {"round", lessetB::tokenType::ROUND},
         {"trunc", lessetB::tokenType::TRUNC},
-        {"length", lessetB::tokenType::LIST_LENGTH},
+        {"size", lessetB::tokenType::LIST_SIZE},
         {"atan2^2", lessetB::tokenType::ATAN2_SQUARED},
         {"lerp", lessetB::tokenType::LERP},
         {"spline", lessetB::tokenType::SPLINE},
@@ -260,6 +267,9 @@ namespace globals
         {"shuffle", lessetB::tokenType::SHUFFLE},
         {"unique", lessetB::tokenType::UNIQUE},
         {"foreach", lessetB::tokenType::FOREACH},
+
+        // "Vector" functions (list but treated funny)
+        {"vec", lessetB::tokenType::VEC_FN},
     };
 
     inline bool oneIndexing{};
@@ -298,7 +308,6 @@ namespace globals
     };
 
     inline size_t functionCallID{};
-    inline std::vector<std::unordered_map<std::string,std::string>> fnCallParams; // Stores arguments for function calls.
 
     const std::unordered_map<std::string, std::string> constants
     {
@@ -399,13 +408,51 @@ namespace globals
         {"AND" , "∧"},
         {">=" , "≥"},
         {"=!" , "≠"},
-        {"*" , "×"},
+        {"*" , "⋅"},
+        {"crossP" , "×"},
+        {"langle" , "⟨"},
+        {"rangle" , "⟩"},
         {"pi" , "π"},
         {"eul" , "γ"},
         // {"e" , "ℯ"},
         {"AROUND" , "≈"},
     };
 
+    const std::unordered_map<std::string,std::string> unicodeToAscii
+    {
+        {"≤", "<="},
+        {"ᵉ", "ec"},
+        {"α", "a"},
+
+        {"τ", "tau"},
+        {"ξ", "rnd"},
+        {"∞", "inf"},
+        {"φ", "phi"},
+        {"√", "sqrt"},
+        {"∛", "cbrt"},
+        {"∜", "qtrt"},
+        {"⊕", "XOR"},
+        {"¬", "NOT"},
+        {"∨", "OR"},
+        {"∧", "AND"},
+        {"≥", ">="},
+        {"−", "-"},
+        {"≠", "=!"},
+        {"÷", "/"},
+        {"×", "crossP"},
+        {"⋅", "*"},
+        {"π", "pi"},
+        {"γ", "eul"},
+        {"ℯ", "e"},
+        {"ᵉ", "ec"},
+        {"≈", "AROUND"},
+        {"H₀", "H0"},
+        {"Z₀", "Z0"},
+        {"U₀", "U0"},
+        {"mₐ", "ma"},
+        {"⟨", "langle"},
+        {"⟩", "rangle"},
+    };
 
     size_t threadCount{std::thread::hardware_concurrency()};
 
@@ -461,6 +508,7 @@ namespace globals
         {"^^",    lessetB::BITWISE2},
         {"+",    lessetB::ADDITION},
         {"*",    lessetB::MULTIPLICATION},
+        {"crossP",    lessetB::MULTIPLICATION},
         {"//",    lessetB::MULTIPLICATION},
         {"/",    lessetB::MULTIPLICATION},
         {":",    lessetB::MULTIPLICATION},
@@ -621,6 +669,9 @@ namespace globals
         SPACESHIP,
         NOT,
         GELU,
+        CROSS_PRODUCT,
+        SWAP,
+        TYPEOF,
 
 
     };
@@ -642,6 +693,7 @@ namespace globals
         {"^^",BITWISE_XOR},
         {"+",    ADD},
         {"*",    MULTIPLY},
+        {"crossP",CROSS_PRODUCT},
         {"/",    DIVIDE},
         {":",    DIVIDE},
         {"h*",    MULTIPLY},
@@ -775,6 +827,8 @@ namespace globals
         {"cas",CAS},
         {"cas^2",CAS_SQUARED},
         {"//",FLOOR_DIV},
+        {"swap", SWAP},
+        {"typeof", TYPEOF},
         // {"polar",101}
 
     };

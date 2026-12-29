@@ -365,7 +365,7 @@ symbolCreationError addVariable(const std::pair<std::string,std::string> &newVar
     globals::oss.str("");
     if(globals::symbols.contains(name)) return symbolCreationError::BAD_NAME;
 
-    auto res=calculation<cpp_complex<maxPrecision>>(getTokens(newVariable.second,false,true),NAN);
+    auto res=calculation<cpp_complex<maxPrecision>>(getTokens(lessetB::cleanInput((lessetB::replaceUnicode(newVariable.second))),false,true),NAN);
     if(isEmptyEquation(newVariable.second)) res=cpp_complex<maxPrecision>(0,0);
 
     if(std::holds_alternative<cpp_complex<maxPrecision>>(res))
@@ -2330,10 +2330,8 @@ int main(int argc, char **argv)
                             if(lessetB::globals::separator.at(0)=='\'') lessetB::globals::separator.at(0)=' ';
                             else if(lessetB::globals::separator.at(0)==' ')
                             {
-                                if(lessetB::globals::useDecimalComma) {lessetB::globals::separator.at(0)='\'';}
-                                else lessetB::globals::separator.at(0)=',';
+                                lessetB::globals::separator.at(0)='\'';
                             }
-                            else if(lessetB::globals::separator.at(0)=='.' || lessetB::globals::separator.at(0)==',') lessetB::globals::separator.at(0)='\'';
                             else lessetB::globals::separator='\'';
                             // writeSave(options,g_formatterFlags);
                         }
@@ -2661,12 +2659,6 @@ int main(int argc, char **argv)
             else if(equation=="gayMode")
             {
                 resultPlusEquals = "  =  check style options";
-                secret_showGayMode=true;
-            }
-
-            else if(equation.find("fishthumbs")!=std::string::npos)
-            {
-                resultPlusEquals = "  =  tacky could never";
                 secret_showGayMode=true;
             }
 
@@ -3516,7 +3508,7 @@ void writeInstanceDataScript(const std::string &path, const Instance &inst, cons
     {
         for(const auto &item : resultHistory)
         {
-            script<<'# '<<item.first<<" = "<<item.second<<'\n';
+            script<<"# "<<item.first<<" = "<<item.second<<'\n';
         }
     }
     script.flush();
@@ -3617,7 +3609,7 @@ void readSave(lessetB::Options &options,formatterFlags &flags)
     for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
 
     char separator = settings.get();
-    if(!(separator==',' || separator=='\'' || separator==' ') || (separator==',' && lessetB::globals::useDecimalComma)) separator='\'';
+    if(!(separator=='\'' || separator==' ')) separator='\'';
     if(settings.fail()) return;
     lessetB::globals::separator=separator;
     for(size_t i{}; i<20000 && settings.get()!='\n'; i++) if(i==20000-1) return;
@@ -3940,37 +3932,34 @@ void replaceWithUnicode(std::string &input,
     std::string candidate;
     for (size_t i{}; i < input.length(); i++)
     {
+        candidate.clear();
+        for(size_t j{MAX_KEYWORD_LENGTH}; j>0; j--)
         {
-
-            candidate.clear();
-            for(size_t j{MAX_KEYWORD_LENGTH}; j>0; j--)
+            if(j>input.length()-1) j=input.length()-i;
+            candidate=input.substr(i,j);
+            if(customSymbols.m_functions.contains(candidate) && j+i<input.length() && input[j+i]=='(')
             {
-                if(j>input.length()-1) j=input.length()-i;
-                candidate=input.substr(i,j);
-                if(customSymbols.m_functions.contains(candidate) && j+i<input.length() && input[j+i]=='(')
+                i+=candidate.length();
+                continue;
+            }
+            if(symbols.contains(candidate) ||
+                customSymbols.m_variables.contains(candidate) ||
+                customSymbols.m_lists.contains(candidate) ||
+                customSymbols.m_operations.contains(candidate) ||
+                multiArgFunctions.contains(candidate))
+            {
+                if(multiArgFunctions.contains(candidate))
                 {
-                    i+=candidate.length();
-                    continue;
-                }
-                if(symbols.contains(candidate) ||
-                   customSymbols.m_variables.contains(candidate) ||
-                   customSymbols.m_lists.contains(candidate) ||
-                   customSymbols.m_operations.contains(candidate) ||
-                   multiArgFunctions.contains(candidate))
-                {
-                    if(multiArgFunctions.contains(candidate))
+                    if((i+candidate.length()+1<input.length() && input.at(i+candidate.length()+1)=='('))
                     {
-                        if((i+candidate.length()+1<input.length() && input.at(i+candidate.length()+1)=='('))
-                        {
-                            i+=candidate.length();
-                            break;
-                        }
-                        else if((i+candidate.length()+1>=input.length())) break;
+                        i+=candidate.length();
+                        break;
                     }
-                    if(!lessetB::globals::asciiToUnicode.contains(candidate))
-                        i+=candidate.length()-1;
-                    break;
+                    else if((i+candidate.length()+1>=input.length())) break;
                 }
+                if(!lessetB::globals::asciiToUnicode.contains(candidate))
+                    i+=candidate.length()-1;
+                break;
             }
         }
         if(lessetB::globals::asciiToUnicode.contains(candidate))
@@ -4143,7 +4132,7 @@ void runScript(std::vector<GraphEquation> &graphEquations, lessetB::Options &opt
                 }
                 else
                 {
-                    auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(lessetB::getTokens(eq), NAN);
+                    auto res = lessetB::calculation<boost::multiprecision::cpp_complex<lessetB::maxPrecision>>(lessetB::getTokens(lessetB::cleanInput(lessetB::replaceUnicode(eq))), NAN);
                     if(std::holds_alternative<lessetB::List>(res))
                     {
                         if(instances[currInst].customSymbols.m_lists.contains(name))
@@ -4605,8 +4594,11 @@ void displayOperatorsHelpMenu(std::string &equation,const std::unordered_map<std
     if(ImGui::MenuItem("-")) equation.append("-");
     ImGui::SetItemTooltip("Subtracts left and right or negates right.");
 
+    if(ImGui::MenuItem("⋅")) equation.append("⋅");
+    ImGui::SetItemTooltip("Multiplication, or scalar product for vectors. (*)");
+
     if(ImGui::MenuItem("×")) equation.append("×");
-    ImGui::SetItemTooltip("Multiplication. (*)");
+    ImGui::SetItemTooltip("Cross product for vectors. Acts like regular multiplication elsewhere. (crossProduct)");
 
     if(ImGui::MenuItem("/")) equation.append("/");
     ImGui::SetItemTooltip("Division. Please, not by 0. (÷)");
@@ -4640,6 +4632,9 @@ void displayOperatorsHelpMenu(std::string &equation,const std::unordered_map<std
 
     if(ImGui::MenuItem("[expr]")) equation.append("[]");
     ImGui::SetItemTooltip("List indexing. (Indices begin at %d)",lessetB::globals::oneIndexing);
+
+    if(ImGui::MenuItem("⟨vec⟩")) equation.append("⟨⟩");
+    ImGui::SetItemTooltip("Vector notation. (langle, rangle)");
 
     if(operationContainer.size()>0) ImGui::Separator();
     for(auto op :operationContainer)
@@ -4892,7 +4887,7 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
             ImGui::ColorConvertHSVtoRGB(col.x, col.y, col.z, style.Colors[i].x, style.Colors[i].y, style.Colors[i].z);
         }
     }
-    if(ImGui::Button("Save Style"))
+    if(ImGui::Button("Save"))
     {
         if(ImGui::IsKeyDown(ImGuiMod_Shift))
         {
@@ -4910,7 +4905,7 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
     }
     ImGui::SetItemTooltip("Use shift to open a file dialog instead of saving to executable directory.");
     ImGui::SameLine();
-    if(ImGui::Button("Load Style"))
+    if(ImGui::Button("Load"))
     {
         if(std::filesystem::exists(std::string(std::string(std::filesystem::current_path()) + std::string("/LessetStyle.ini"))) &&
            !ImGui::IsKeyDown(ImGuiMod_Shift))
@@ -4934,7 +4929,27 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
         ImGui::SetItemTooltip("Use shift to open a file dialog instead of loading from executable directory.");
     }
     else ImGui::SetItemTooltip("Save \"LessetStyle.ini\" to the executable's path to auto load it on startup.");
+    // static bool burnYourEyes{};
+    // ImGui::SameLine();
+    // if(ImGui::Button(burnYourEyes ? "Dark" : "Light"))
+    // {
+    //     burnYourEyes=!burnYourEyes;
+    //     if(burnYourEyes)
+    //     {
+    //         ImPlot::StyleColorsLight();
 
+    //         ImGui::StyleColorsLight();
+    //         ImGuiStyle& style = ImGui::GetStyle();
+    //         style.Colors[ImGuiCol_Text]={0,0,0,1};
+    //         style.Colors[ImGuiCol_FrameBg]={.8,.8,.8,1};
+    //     }
+    //     else
+    //     {
+    //         ImGui::StyleColorsDark();
+    //         ImPlot::StyleColorsDark();
+    //         ImGuiStyle& style = ImGui::GetStyle();
+    //     }
+    // }
     if(showGayMode)
     {
         ImGui::SameLine();
@@ -4946,8 +4961,6 @@ inline void displayStyleMenu(ImGuiStyle &style, lessetB::Options &options, bool 
     else ImGui::SameLine();
     if(ImGui::Checkbox("Decimal Comma", &lessetB::globals::useDecimalComma))
     {
-        if(lessetB::globals::separator.at(0) == '.' && !lessetB::globals::useDecimalComma) lessetB::globals::separator.at(0) = ',';
-        else if(lessetB::globals::separator.at(0) == ',' && lessetB::globals::useDecimalComma) lessetB::globals::separator.at(0) = '\'';
         writeSave(options,g_formatterFlags);
     }
     ImGui::SetItemTooltip("Use comma for decimal places and semicolon for function argument separation. (Except in signatures)");
@@ -5234,7 +5247,7 @@ bool hasNAN(const std::pair<std::vector<std::vector<double>>,std::pair<std::vect
 
 int formatInput(std::string &eq, const lessetB::CustomSymbols &customSymbols, const formatterFlags flags)
 {
-    eq = lessetB::cleanInput(lessetB::replaceUnicode(eq),false);
+    eq = lessetB::cleanInput(lessetB::replaceUnicode(eq),false,false);
     int unclosed{};
     if(flags & CLOSE_PARENTHESES)
     {

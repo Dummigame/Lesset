@@ -186,7 +186,7 @@ enum class tokenType : char8_t
 
     LIST,
     LIST_INDEX,
-    LIST_LENGTH,
+    LIST_SIZE,
 
     // These return lists
     LIST_FN,
@@ -195,6 +195,9 @@ enum class tokenType : char8_t
     SHUFFLE,
     UNIQUE,
     FOREACH,
+
+    VECTOR,
+    VEC_FN,
 
 
     INVALID, // Placeholder
@@ -287,11 +290,14 @@ struct Operation
 struct List
 {
     std::vector<std::string> m_values;
+    tokenType m_type=tokenType::LIST;
+
     template<typename T> [[nodiscard]] T get(const size_t i) const
     {
         if constexpr(std::is_same<T,cpp_complex<maxPrecision>>()) return static_cast<cpp_complex<maxPrecision>>(m_values[i]);
         else return sscanfWrapper(m_values[i]);
     }
+    [[nodiscard]] tokenType type() const {return m_type;}
     explicit List(const std::vector<std::string> &values) : m_values(values){};
     List() = default;
 };
@@ -315,10 +321,10 @@ class Token;
 #include "globals.hpp"
 
 
-[[nodiscard]] inline std::string cleanInput(const std::string& s, bool changeSeparators = true)
+[[nodiscard]] inline std::string cleanInput(const std::string& s, bool changeSeparators = true, bool deleteComments=true)
 {
     std::string equation=s;
-    if(equation.contains('#')) equation.erase(equation.find('#'));
+    if(deleteComments && equation.contains('#')) equation.erase(equation.find('#'));
     for(size_t i{}; i < equation.length(); i++)
         if(equation.at(i) < ' ') equation.erase(i--, 1); // Delete unprintable characters and unicode
     for(size_t i{}; i < equation.length(); i++)
@@ -505,7 +511,7 @@ class Token
         }
         else if(m_category==tokenCategory::FUNCTION)
         {
-            return U_PREFIX+R_ASSOCIATIVE;
+            return FUNCTION_LIKE;
         }
         else return NOP;
     }
@@ -514,7 +520,7 @@ class Token
     {
         if(type==tokenType::NUMBER || type==tokenType::VARIABLE || type==tokenType::CONSTANT) return tokenCategory::NUMBER;
 
-        if(type==tokenType::LIST)                                                                                  return tokenCategory::LIST;
+        if(type==tokenType::LIST || type == tokenType::VECTOR)                                                     return tokenCategory::LIST;
 
         if(type==tokenType::FUNCTION)                                                                              return tokenCategory::FUNCTION;
 
@@ -713,7 +719,7 @@ class Token
     m_type(tokenType::NUMBER), m_info(determineOperatorAttributes()), m_category(tokenCategory::NUMBER), m_num(value), m_precedence(precedence()){}
     ///////////////////////////////////////////////
     template<typename T>
-    [[nodiscard]] T number(T xValue=NAN) const
+    [[nodiscard]] const T number(T xValue=NAN) const
     {
         if(m_type==tokenType::LIST) return NAN;
         if constexpr((std::is_same_v<T,cpp_complex<maxPrecision>> || std::is_same_v<T,graphNum>))
@@ -732,7 +738,7 @@ class Token
         else return NAN;
     }
     ///////////////////////////////////////////////
-    [[nodiscard]] std::string value() const
+    [[nodiscard]] const std::string value() const
     {
         if(!m_value.empty()) return m_value;
         else
@@ -743,11 +749,11 @@ class Token
             return oss.str();
         }
     }
-    [[nodiscard]] tokenType type() const
+    [[nodiscard]] const tokenType type() const
     {
         return m_type;
     }
-    [[nodiscard]] tokenCategory category() const
+    [[nodiscard]] const tokenCategory category() const
     {
         return m_category;
     }
@@ -810,7 +816,7 @@ std::variant<Token, T> evaluateCustomFn( const Token &arg, const T &xValue, cons
 
 
 // List functions
-template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
+template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams, tokenType type);
 template <typename T> Token evaluateRepeat( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T> Token evaluateSort  ( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
 template <typename T> Token evaluateShuffle( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams);
@@ -830,41 +836,58 @@ inline bool isValidName(std::string &name, bool modifyName=false);
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-[[nodiscard]] inline std::string replaceUnicode(std::string equation)
+[[nodiscard]] inline std::string replaceUnicode(std::string s)
 {
-    for(size_t i{}; i<equation.length(); i++)
+    for(size_t i{}; i<s.length(); i++)
     {
-        if(equation.find("≤", i) == i) equation.replace(i, sizeof("≤") - 1, "<=");
-        else if(equation.find("ᵉ", i) == i) equation.replace(i, sizeof("ᵉ") - 1, "ec");
-        else if(equation.find("α", i) == i) equation.replace(i, sizeof("α") - 1, "a");
+        for(size_t j{MAX_KEYWORD_LENGTH}; j>0;  j--)
+        {
 
-        else if(equation.find("τ", i) == i) equation.replace(i, sizeof("τ") - 1, "tau");
-        else if(equation.find("ξ", i) == i) equation.replace(i, sizeof("ξ") - 1, "rnd");
-        else if(equation.find("∞", i) == i) equation.replace(i, sizeof("∞") - 1, "inf");
-        else if(equation.find("φ", i) == i) equation.replace(i, sizeof("φ") - 1, "phi");
-        else if(equation.find("√", i) == i) equation.replace(i, sizeof("√") - 1, "sqrt");
-        else if(equation.find("∛", i) == i) equation.replace(i, sizeof("∛") - 1, "cbrt");
-        else if(equation.find("∜", i) == i) equation.replace(i, sizeof("∜") - 1, "qtrt");
-        else if(equation.find("⊕", i) == i) equation.replace(i, sizeof("⊕") - 1, "XOR");
-        else if(equation.find("¬", i) == i) equation.replace(i, sizeof("¬") - 1, "NOT");
-        else if(equation.find("∨", i) == i) equation.replace(i, sizeof("∨") - 1, "OR");
-        else if(equation.find("∧", i) == i) equation.replace(i, sizeof("∧") - 1, "AND");
-        else if(equation.find("≥", i) == i) equation.replace(i, sizeof("≥") - 1, ">=");
-        else if(equation.find("−", i) == i) equation.replace(i, sizeof("−") - 1, "-");
-        else if(equation.find("≠", i) == i) equation.replace(i, sizeof("≠") - 1, "=!");
-        else if(equation.find("÷", i) == i) equation.replace(i, sizeof("÷") - 1, "/");
-        else if(equation.find("×", i) == i) equation.replace(i, sizeof("×") - 1, "*");
-        else if(equation.find("π", i) == i) equation.replace(i, sizeof("π") - 1, "pi");
-        else if(equation.find("γ", i) == i) equation.replace(i, sizeof("γ") - 1, "eul");
-        else if(equation.find("ℯ", i) == i) equation.replace(i, sizeof("ℯ") - 1, "e");
-        else if(equation.find("ᵉ", i) == i) equation.replace(i, sizeof("ᵉ") - 1, "ec");
-        else if(equation.find("≈", i) == i) equation.replace(i, sizeof("≈") - 1, "AROUND");
-        else if(equation.find("H₀", i) == i) equation.replace(i, sizeof("H₀") - 1, "H0");
-        else if(equation.find("Z₀", i) == i) equation.replace(i, sizeof("Z₀") - 1, "Z0");
-        else if(equation.find("U₀", i) == i) equation.replace(i, sizeof("U₀") - 1, "U0");
-        else if(equation.find("mₐ", i) == i) equation.replace(i, sizeof("mₐ") - 1, "ma");
+            if(j>s.length()) j=s.length();
+            size_t offset{};
+            size_t argCount{1};
+            if(globals::unicodeToAscii.contains(s.substr(i,j)))
+            {
+                s.replace(i,j, globals::unicodeToAscii.at(s.substr(i,j)));
+            }
+        }
     }
-    return equation;
+    // for(size_t i{}; i<s.length(); i++)
+    // {
+    //     if(s.find("≤", i) == i) s.replace(i, sizeof("≤") - 1, "<=");
+    //     else if(s.find("ᵉ", i) == i) s.replace(i, sizeof("ᵉ") - 1, "ec");
+    //     else if(s.find("α", i) == i) s.replace(i, sizeof("α") - 1, "a");
+
+    //     else if(s.find("τ", i) == i) s.replace(i, sizeof("τ") - 1, "tau");
+    //     else if(s.find("ξ", i) == i) s.replace(i, sizeof("ξ") - 1, "rnd");
+    //     else if(s.find("∞", i) == i) s.replace(i, sizeof("∞") - 1, "inf");
+    //     else if(s.find("φ", i) == i) s.replace(i, sizeof("φ") - 1, "phi");
+    //     else if(s.find("√", i) == i) s.replace(i, sizeof("√") - 1, "sqrt");
+    //     else if(s.find("∛", i) == i) s.replace(i, sizeof("∛") - 1, "cbrt");
+    //     else if(s.find("∜", i) == i) s.replace(i, sizeof("∜") - 1, "qtrt");
+    //     else if(s.find("⊕", i) == i) s.replace(i, sizeof("⊕") - 1, "XOR");
+    //     else if(s.find("¬", i) == i) s.replace(i, sizeof("¬") - 1, "NOT");
+    //     else if(s.find("∨", i) == i) s.replace(i, sizeof("∨") - 1, "OR");
+    //     else if(s.find("∧", i) == i) s.replace(i, sizeof("∧") - 1, "AND");
+    //     else if(s.find("≥", i) == i) s.replace(i, sizeof("≥") - 1, ">=");
+    //     else if(s.find("−", i) == i) s.replace(i, sizeof("−") - 1, "-");
+    //     else if(s.find("≠", i) == i) s.replace(i, sizeof("≠") - 1, "=!");
+    //     else if(s.find("÷", i) == i) s.replace(i, sizeof("÷") - 1, "/");
+    //     else if(s.find("×", i) == i) s.replace(i, sizeof("×") - 1, "crossP");
+    //     else if(s.find("⋅", i) == i) s.replace(i, sizeof("⋅") - 1, "*");
+    //     else if(s.find("π", i) == i) s.replace(i, sizeof("π") - 1, "pi");
+    //     else if(s.find("γ", i) == i) s.replace(i, sizeof("γ") - 1, "eul");
+    //     else if(s.find("ℯ", i) == i) s.replace(i, sizeof("ℯ") - 1, "e");
+    //     else if(s.find("ᵉ", i) == i) s.replace(i, sizeof("ᵉ") - 1, "ec");
+    //     else if(s.find("≈", i) == i) s.replace(i, sizeof("≈") - 1, "AROUND");
+    //     else if(s.find("H₀", i) == i) s.replace(i, sizeof("H₀") - 1, "H0");
+    //     else if(s.find("Z₀", i) == i) s.replace(i, sizeof("Z₀") - 1, "Z0");
+    //     else if(s.find("U₀", i) == i) s.replace(i, sizeof("U₀") - 1, "U0");
+    //     else if(s.find("mₐ", i) == i) s.replace(i, sizeof("mₐ") - 1, "ma");
+    //     else if(s.find("⟨", i) == i) s.replace(i, sizeof("⟨") - 1, "langle");
+    //     else if(s.find("⟩", i) == i) s.replace(i, sizeof("⟩") - 1, "rangle");
+    // }
+    return s;
 }
 
 inline void setupContext(const Options &options, const CustomSymbols& ctx, bool reportErrors)
@@ -872,6 +895,8 @@ inline void setupContext(const Options &options, const CustomSymbols& ctx, bool 
     globals::oss.precision(maxPrecision);
     globals::error = false;
 
+    globals::prevUserFunctions=globals::userFunctions;
+    globals::prevUserOperations=globals::userOperations;
     globals::userFunctions = ctx.m_functions;
     globals::userVariables = ctx.m_variables;
     globals::userOperations = ctx.m_operations;
@@ -881,6 +906,10 @@ inline void setupContext(const Options &options, const CustomSymbols& ctx, bool 
     globals::reportErrors = reportErrors;
     globals::tempLists.clear();
 
+    globals::points.first.clear();
+    globals::points.second.first.clear();
+    globals::points.second.second.clear();
+
     getTokens("", true);
 }
 
@@ -888,16 +917,10 @@ inline void setupContext(const Options &options, const CustomSymbols& ctx, bool 
 inline bool evaluateEquation(Options &options, bool passedInAsArg, bool reportErrors, std::string &equation, std::map<std::string, std::string> &resultHistory,
                              std::string &result, CustomSymbols& ctx)
 {
-    #ifdef LESSET_INCLUDE_DEBUG
-    // if(globals::debugCout)
-    //     std::cout << "evaluateEquation()\n";
-    #endif
     std::string initialEquation = equation;
     setupContext(options,ctx, reportErrors);
     std::ostringstream resultAsOSStream;
     resultAsOSStream.precision(maxPrecision);
-
-    if(equation.contains('#')) equation.erase(equation.find('#'));
 
     if(equation.empty())
     {
@@ -975,8 +998,9 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool reportEr
         if(std::holds_alternative<List>(res))
         {
             resultIsNumeric=false;
-            resultAsOSStream<<'[';
+
             const auto &list = std::get<List>(res);
+            resultAsOSStream<<((list.type()==tokenType::LIST) ? "[" : "⟨");
             for(size_t i{}; i<list.m_values.size(); i++)
             {
                 if(options.prettyPrinting)
@@ -986,7 +1010,7 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool reportEr
                 else resultAsOSStream<<list.m_values[i];
                 if(i+1<list.m_values.size()) resultAsOSStream<<", ";
             }
-            resultAsOSStream<<']';
+            resultAsOSStream<<((list.type()==tokenType::LIST) ? "]" : "⟩");
 
         }
         else resultAsOSStream<<std::get<cpp_complex<maxPrecision>>(res);
@@ -1340,7 +1364,6 @@ inline bool evaluateEquation(Options &options, bool passedInAsArg, bool reportEr
     }
 
 cleanup:
-    globals::fnCallParams.clear();
     globals::prevUserFunctions = globals::userFunctions;
     globals::prevUserOperations = globals::userOperations;
     globals::tempLists.clear();
@@ -1431,6 +1454,12 @@ cleanup:
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+void updateNestingLevel(const std::string &s, const size_t pos, int &nestingLevel)
+{
+    if(s[pos]=='(' || s.find("langle",pos)==pos) nestingLevel++;
+    else if(s[pos]==')' || s.find("rangle",pos)==pos) nestingLevel--;
+}
+
 inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &tokens, const std::string& functionName, size_t &i, bool &inFunctionCall, size_t argCount)
 {
     size_t initialI{i};
@@ -1458,8 +1487,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
                 if((i<input.length()-1 && nestingLevel==0 && input.at(i)=='(' && input.at(i+1)==')') ||
                    (i==input.length()-1 && nestingLevel==0 && input.at(i)=='(')) argFound=0; // No arguments
 
-                if(input.at(i)==')') nestingLevel--;
-                else if(input.at(i)=='(') nestingLevel++;
+                updateNestingLevel(input, i, nestingLevel);
                 currentToken.push_back(input.at(i));
                 if(nestingLevel==0 || i==input.length()-1)
                 {
@@ -1494,7 +1522,6 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
 // Pretty much a lexer.
 [[nodiscard]] inline std::vector<Token> getTokens(const std::string &input, bool resetFirstRun, bool noMemoize, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-
     for(std::pair<std::string,Function> fn : globals::userFunctions)
     {
         if(globals::prevUserFunctions.find(fn.first)==globals::prevUserFunctions.end())
@@ -1562,8 +1589,7 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
                     }
                     inFunctionCall=true;
                 }
-                if(input.at(i)==')') nestingLevel--;
-                else if(input.at(i)=='(') nestingLevel++;
+                updateNestingLevel(input, i, nestingLevel);
                 if(nestingLevel==0 && input.at(i)=='|') absNestingLevel--;
                 if(absNestingLevel<0)
                 {
@@ -1594,13 +1620,29 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
             if(j>inputLen-i) j=inputLen-i;
             if(j<2) break;
             size_t offset{};
-            if(globals::multiArgFunctions.find(input.substr(i,j))!=globals::multiArgFunctions.end())
+            size_t argCount{1};
+            if(globals::multiArgFunctions.contains(input.substr(i,j)))
             {
-                offset=globals::multiArgFunctions.find(input.substr(i,j))->first.length();
+                auto fn = globals::multiArgFunctions.find(input.substr(i,j));
+                offset=fn->first.length();
+                switch(fn->second)
+                {
+                    case tokenType::LIST_FN: argCount=0; break;
+                    case tokenType::VEC_FN: argCount=0; break;
+                    // case tokenType::IN_RANGE: argCount=3; break;
+                    // case tokenType::RNDINT: argCount=2; break;
+                    // case tokenType::ATAN2: argCount=2; break;
+                    // case tokenType::MIX: argCount=3; break;
+                    // case tokenType::ATAN2_SQUARED: argCount=2; break;
+                    case tokenType::LIST_SIZE: argCount=0; break;
+                    // case tokenType::LERP: argCount=3; break;
+                    // case tokenType::SPLINE: argCount=5; break;
+                    default: break;
+                }
 
                 if(i+offset<inputLen && input.at(i+offset)=='(')
                 {
-                    parseMultiArgFunction(input.substr(i),tokens,input.substr(i,offset),i,inFunctionCall);
+                    parseMultiArgFunction(input.substr(i),tokens,input.substr(i,offset),i,inFunctionCall, argCount);
                     contin=true;
                 }
                 if(i>=inputLen)
@@ -1638,11 +1680,48 @@ inline void parseMultiArgFunction(const std::string &input, std::vector<Token> &
         if(currentToken.empty() && input.at(i)=='(')
             for(; i<input.length(); i++)
             {
-                if(input.at(i)==')') nestingLevel--;
-                else if(input.at(i)=='(') nestingLevel++;
+                updateNestingLevel(input, i, nestingLevel);
                 if(nestingLevel!=0)currentToken.push_back(input.at(i));
                 if(nestingLevel==0 || i==inputLen-1) break;
             }
+        if(currentToken.empty() && input.find("langle",i)==i)
+        {
+            bool hasAdded{};
+            for(i+=sizeof("langle")-1, nestingLevel++; i<input.length(); i++)
+            {
+                if(input.find("langle",i)==i)
+                {
+                    currentToken.append("langle");
+                    i+=sizeof("langle")-2;
+                    nestingLevel++;
+                    continue;
+                }
+                else if(input.find("rangle",i)==i)
+                {
+                    if(nestingLevel>1) currentToken.append("rangle");
+                    i+=sizeof("rangle")-2;
+                    nestingLevel--;
+                    continue;
+                }
+                if(nestingLevel!=0)currentToken.push_back(input.at(i));
+                if(nestingLevel==0 || i==inputLen-1)
+                {
+                    hasAdded=true;
+                    tokens.emplace_back("vec("+currentToken+")",tokenType::VEC_FN);
+                    currentToken.clear();
+                    i--;
+                    break;
+                }
+            }
+            if(!hasAdded)
+            {
+                tokens.emplace_back("vec("+currentToken+")",tokenType::VEC_FN);
+                currentToken.clear();
+                i--;
+                break;
+            }
+            continue;
+        }
 
         // Parse List Index
         if(currentToken.empty() && i<inputLen && input.at(i)=='[')
@@ -1901,7 +1980,7 @@ void handleBinary(std::vector<Token> &tokens, int &i, const T &xValue, const std
 
 const List getListFromToken(Token &tok)
 {
-    if(tok.type()!=tokenType::LIST) return {};
+    if(tok.category()!=tokenCategory::LIST) return {};
     if(globals::userLists.contains(tok.value()))
     {
         return globals::userLists[tok.value()];
@@ -1935,16 +2014,37 @@ std::string numToString(T n)
 template <typename T>
 void handlePostfixUnaryList(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-    Token evaluatedUnary = evaluateUnaryList<T>(tokens.at(i), tokens.at(i + 1), xValue);
-    tokens.at(i) = evaluatedUnary;
+    tokenType resultType = tokens[i].type();
+    auto res = evaluateUnaryList<T>(tokens.at(i), tokens.at(i+1), xValue);
+    if(std::holds_alternative<Token>(res))
+    {
+        Token evaluatedUnary=Token(std::get<Token>(res).value(),resultType);
+        tokens.at(i)=evaluatedUnary;
+    }
+    else if(std::holds_alternative<T>(res))
+    {
+        T evaluatedUnary=std::get<T>(res);
+        tokens.at(i)=Token(evaluatedUnary);
+    }
     tokens.erase(tokens.begin() + i+1);
+    i--;
 }
 
 template <typename T>
 void handlePrefixUnaryList(std::vector<Token> &tokens, int &i, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
 {
-    Token evaluatedUnary = evaluateUnaryList<T>(tokens.at(i), tokens.at(i - 1), xValue);
-    tokens.at(i - 1) = evaluatedUnary;
+    tokenType resultType = tokens[i].type();
+    auto res = evaluateUnaryList<T>(tokens.at(i), tokens.at(i-1), xValue);
+    if(std::holds_alternative<Token>(res))
+    {
+        Token evaluatedUnary=Token(std::get<Token>(res).value(),resultType);
+        tokens.at(i-1)=evaluatedUnary;
+    }
+    else if(std::holds_alternative<T>(res))
+    {
+        T evaluatedUnary=std::get<T>(res);
+        tokens.at(i-1)=Token(evaluatedUnary);
+    }
     tokens.erase(tokens.begin() + i);
     i--;
 }
@@ -1954,10 +2054,12 @@ void handleBinaryList(std::vector<Token> &tokens, int &i, const T &xValue, const
 {
     // This code is peak laziness slop
     std::string name;
+    tokenType resultType{tokenType::LIST}; // Prevent type decay from vector to list
     for(size_t j{}; j<=2; j+=2)
     {
-        if(tokens[i-j].type()!=tokenType::LIST)
+        if(tokens[i-j].category()!=tokenCategory::LIST)
         {
+            resultType=tokens[i-(2-j)].type();
             T num = tokens[i-j].number(xValue);
             size_t n = getListFromToken(tokens[i-(2-j)]).m_values.size();
             List asList;
@@ -1971,9 +2073,19 @@ void handleBinaryList(std::vector<Token> &tokens, int &i, const T &xValue, const
             globals::tempLists.emplace(name,asList);
         }
     }
+    if(tokens[i-2].type()==tokenType::VECTOR && tokens[i].type()==tokenType::VECTOR) resultType=tokenType::VECTOR;
 
-    Token evaluatedBinary=evaluateBinaryList<T>(tokens.at(i-2), tokens.at(i-1), tokens.at(i), xValue);
-    tokens.at(i-2)=evaluatedBinary;
+    auto res = evaluateBinaryList<T>(tokens.at(i-2), tokens.at(i-1), tokens.at(i), xValue);
+    if(std::holds_alternative<Token>(res))
+    {
+        Token evaluatedBinary=Token(std::get<Token>(res).value(),resultType);
+        tokens.at(i-2)=evaluatedBinary;
+    }
+    else if(std::holds_alternative<T>(res))
+    {
+        T evaluatedBinary=std::get<T>(res);
+        tokens.at(i-2)=Token(evaluatedBinary);
+    }
     tokens.erase(tokens.begin()+i-1,tokens.begin()+i+1);
     i-=2;
     // if(!name.empty())
@@ -2114,6 +2226,13 @@ std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, con
                                    tokens[i-1].category()==tokenCategory::LIST && tokens[i].category()==tokenCategory::NUMBER ||
                                    tokens[i-1].category()==tokenCategory::LIST && tokens[i].category()==tokenCategory::LIST))
                         {
+                            if((tokens[i-1].type()==tokenType::VECTOR && tokens[i].type()==tokenType::VECTOR))
+                            {
+                                tokens[i-1]=Token(NAN);
+                                tokens.erase(tokens.begin()+i);
+                                i--;
+                                return;
+                            }
                             tokens.insert(tokens.begin()+i,{"*",tokenType::BINARYOP});
                             i++;
                             handleBinaryList(tokens,i,xValue,fnCallParams);
@@ -2251,8 +2370,9 @@ std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, con
                                 if(std::holds_alternative<List>(res))
                                 {
                                     auto name = std::format("\\{}",globals::tempLists.size());
-                                    globals::tempLists.emplace(name,std::get<List>(res));
-                                    tokens[i]=Token(name,tokenType::LIST);
+                                    auto list = std::get<List>(res);
+                                    globals::tempLists.emplace(name,list);
+                                    tokens[i]=Token(name,list.type());
                                     goto skipAssignment;
                                 }
                                 else evaluatedSubexpr=std::get<T>(res);
@@ -2318,10 +2438,11 @@ std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, con
                             case tokenType::FROM_BIN:evaluatedSubexpr=evaluateFromBin<T>(tokens.at(i)); break;
                             case tokenType::FROM_OCT:evaluatedSubexpr=evaluateFromOct<T>(tokens.at(i)); break;
                             case tokenType::IN_RANGE:evaluatedSubexpr=evaluateInRange(tokens.at(i), xValue, fnCallParams); break;
-                            case tokenType::LIST_LENGTH: evaluatedSubexpr=evaluateLength<T>(tokens.at(i), xValue, fnCallParams); break;
+                            case tokenType::LIST_SIZE: evaluatedSubexpr=evaluateLength<T>(tokens.at(i), xValue, fnCallParams); break;
                             case tokenType::LERP: evaluatedSubexpr=evaluateLerp(tokens[i], xValue, fnCallParams); break;
                             case tokenType::SPLINE: evaluatedSubexpr=evaluateSpline(tokens[i], xValue, fnCallParams); break;
-                            case tokenType::LIST_FN: tokens[i]=evaluateListFn(tokens[i],xValue,fnCallParams); goto skipAssignment;
+                            case tokenType::LIST_FN: tokens[i]=evaluateListFn(tokens[i],xValue,fnCallParams, tokenType::LIST); goto skipAssignment;
+                            case tokenType::VEC_FN: tokens[i]=evaluateListFn(tokens[i],xValue,fnCallParams, tokenType::VECTOR); goto skipAssignment;
                             case tokenType::REPEAT: tokens[i]=evaluateRepeat(tokens[i],xValue,fnCallParams); goto skipAssignment;
                             case tokenType::SORT: tokens[i]=evaluateSort(tokens[i],xValue,fnCallParams); goto skipAssignment;
                             case tokenType::SHUFFLE: tokens[i]=evaluateShuffle(tokens[i],xValue,fnCallParams); goto skipAssignment;
@@ -2343,13 +2464,14 @@ std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, con
             if( tokens.at(0).number(xValue)==T(-0)) tokens.at(0)=Token(tokenType::NUMBER,"0");
             if( tokens.at(0).type()==tokenType::VARIABLE) return xValue;
             if((tokens.at(0).type()==tokenType::NUMBER || tokens.at(0).type()==tokenType::CONSTANT)) return tokens.at(0).number(xValue);
-            if( tokens[0].type()==tokenType::LIST)
+            if( tokens[0].category()==tokenCategory::LIST)
             {
                 if(globals::userLists.contains(tokens[0].value())) return globals::userLists[tokens[0].value()];
                 List list;
                 if(globals::tempLists.contains(tokens[0].value()))
                 {
                     globals::tempLists.cvisit(tokens[0].value(), [&](const auto& val){list=val.second;});
+                    list.m_type=tokens[0].type();
                     // globals::tempLists.erase(tokens[0].value());
                     return list;
                 }
@@ -2370,19 +2492,21 @@ std::variant<T,List> calculation(std::vector<Token> tokens, const T &xValue, con
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 
-template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams)
+template <typename T> Token evaluateListFn( const Token &arg, const T &xValue, const std::unordered_map<std::string, std::string> &fnCallParams, tokenType type)
 {
     std::vector<T> argVals;
     if(evaluateArgs(arg, xValue, argVals, fnCallParams)) return {"invalid",tokenType::INVALID};
-    std::vector<std::string> list;
-    list.reserve(argVals.size());
+    List list;
+    list.m_type=type;
+    list.m_values.reserve(argVals.size());
     for(const auto &val : argVals)
     {
-        list.emplace_back(numToString(val));
+        list.m_values.emplace_back(numToString(val));
     }
     auto name = std::format("\\{}",globals::tempLists.size());
     globals::tempLists.emplace(name,list);
-    return {name,tokenType::LIST};
+
+    return {name, type};
 
 
 }
@@ -2399,8 +2523,7 @@ template <typename T> Token evaluateForeach( const Token &arg, const T &xValue, 
     for(size_t i{}; i<arg.value().length() && nestingLevel>=0; i++)
     {
 
-        if(arg.value().at(i)=='(') nestingLevel++;
-        else if(arg.value().at(i)==')') nestingLevel--;
+        updateNestingLevel(arg.value(), i, nestingLevel);
         if(nestingLevel<0) break;
         if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
         else
@@ -2543,15 +2666,33 @@ std::variant<Token, T> evaluateAbs( const Token &arg, const T &xValue, const std
     else
     {
         List list = std::get<List>(res);
-        for(size_t i{}; i<list.m_values.size(); i++)
+        switch(list.type())
         {
-            auto &item = list.m_values[i];
-            T tmp = abs(list.get<T>(i));
-            item=numToString(tmp);
+            case tokenType::LIST:
+            {
+                for(size_t i{}; i<list.m_values.size(); i++)
+                {
+                    auto &item = list.m_values[i];
+                    T tmp = abs(list.get<T>(i));
+                    item=numToString(tmp);
+                }
+                auto name = std::format("\\{}",globals::tempLists.size());
+                globals::tempLists.emplace(name,list);
+                return Token(name,list.type());
+            }
+            case tokenType::VECTOR:
+            {
+                T total;
+                for(size_t i{}; i<list.m_values.size(); i++)
+                {
+                    // auto &item = list.m_values[i];
+                    T tmp = pow(abs(list.get<T>(i)),2);
+                    total+=tmp;
+                }
+                return sqrt(total);
+            }
+            default: return NAN;
         }
-        auto name = std::format("\\{}",globals::tempLists.size());
-        globals::tempLists.emplace(name,list);
-        return Token(name,tokenType::LIST);
     }
 }
 
@@ -2590,8 +2731,7 @@ bool evaluateArgs( const Token &arg, const T &xValue, std::vector<T>&argVals, co
     {
         if(globals::error) return true;
 
-        if(arg.value().at(i)=='(') nestingLevel++;
-        else if(arg.value().at(i)==')') nestingLevel--;
+        updateNestingLevel(arg.value(), i, nestingLevel);
         if(nestingLevel<0) break;
         if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
         else
@@ -3009,8 +3149,7 @@ T evaluateDiff( const Token &arg, const T &xValue, const std::unordered_map<std:
         for(size_t i{}; i<arg.value().length() && nestingLevel>=0 && argVals.size()<2; i++)
         {
             if(globals::error) return NAN;
-            if(arg.value().at(i)=='(') nestingLevel++;
-            else if(arg.value().at(i)==')') nestingLevel--;
+            updateNestingLevel(arg.value(), i, nestingLevel);
             if(nestingLevel<0) break;
             if(!(arg.value().at(i)==',' && nestingLevel==0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
             else
@@ -3126,8 +3265,7 @@ std::variant<Token, T> evaluateIf( const Token &arg, const T &xValue, const std:
         for(size_t i{}; i<arg.value().length() && nestingLevel>=0 && argVals.size()<3; i++)
         {
             if(globals::error) return true;
-            if(arg.value().at(i)=='(') nestingLevel++;
-            else if(arg.value().at(i)==')') nestingLevel--;
+            updateNestingLevel(arg.value(), i, nestingLevel);
             if(nestingLevel<0) break;
             if((arg.value().at(i)!=',' || nestingLevel!=0) && i<arg.value().length()) currentToken.push_back(arg.value().at(i));
             else
@@ -3359,6 +3497,7 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
         {
             case ADD: return x+y;
             case MULTIPLY: return x*y;
+            case CROSS_PRODUCT: return x*y; // Should be the same as regular multiplication for two numbers
             case DIVIDE: return x/y;
             case FLOOR_DIV: return floor(x.real()/y.real());
             case EXPONENTIATE:
@@ -3429,19 +3568,76 @@ T evaluateBinary(Token &numberTokenLeft, Token &operation, Token &numberTokenRig
 
 
 template<typename T>
-Token evaluateBinaryList(Token &listLeft, Token &operation, Token &listRight, const T &xValue)
+std::variant<Token, T> evaluateBinaryList(Token &listLeft, Token &operation, Token &listRight, const T &xValue)
 {
 
     if(globals::error) return {};
     List xs{getListFromToken(listLeft)};
     List ys{getListFromToken(listRight)};
 
-    List res;
+
     T y;
     T x;
+    tokenType resultType{tokenType::LIST};
+
+    if((listLeft.type()==tokenType::VECTOR && listRight.type() == tokenType::VECTOR) && globals::opToID.contains(operation.value()))
+    {
+        using namespace globals;
+        idToOp id=globals::opToID.find(operation.value())->second;
+
+        switch(id)
+        {
+            case MULTIPLY:
+            {
+                T total{};
+                for(size_t i{}; i < xs.m_values.size() && i < ys.m_values.size(); i++)
+                {
+                    y = ys.get<T>(i);
+                    x = xs.get<T>(i);
+                    Token xTok{x};
+                    Token yTok{y};
+                    total+=evaluateBinary(xTok, operation, yTok, xValue);
+                }
+                return total;
+            }
+            case CROSS_PRODUCT:
+            {
+                if(ys.m_values.size()==3 && xs.m_values.size()==3)
+                {
+                    resultType=tokenType::VECTOR;
+                    List res;
+                    res.m_type=tokenType::VECTOR;
+                    res.m_values.reserve(3);
+                    T x1 = xs.get<T>(0);
+                    T x2 = xs.get<T>(1);
+                    T x3 = xs.get<T>(2);
+                    T y1 = ys.get<T>(0);
+                    T y2 = ys.get<T>(1);
+                    T y3 = ys.get<T>(2);
+                    res.m_values.emplace_back(numToString(x2*y3-x3*y2));
+                    res.m_values.emplace_back(numToString(x3*y1-x1*y3));
+                    res.m_values.emplace_back(numToString(x1*y2-x2*y1));
+                    auto name = std::format("\\{}", globals::tempLists.size());
+                    globals::tempLists.emplace(name, res);
+                    return Token(name, resultType);
+                }
+            }
+        }
+    }
+    List res;
     res.m_values.reserve(fmin(xs.m_values.size(), ys.m_values.size()));
     for(size_t i{}; i < xs.m_values.size() && i < ys.m_values.size(); i++)
     {
+        // if((listLeft.type()==tokenType::VECTOR || listRight.type() == tokenType::VECTOR) &&
+        //    ys.m_values.size()!=xs.m_values.size())
+        // {
+        //     if(globals::reportErrors)
+        //     {
+        //         globals::errorMessage+="Vectors must have equivalent"
+        //     }
+        //     return NAN;
+        // }
+        resultType=tokenType::LIST;
         y = ys.get<T>(i);
         x = xs.get<T>(i);
         Token xTok{x};
@@ -3450,14 +3646,35 @@ Token evaluateBinaryList(Token &listLeft, Token &operation, Token &listRight, co
     }
     auto name = std::format("\\{}", globals::tempLists.size());
     globals::tempLists.emplace(name, res);
-    return {name, tokenType::LIST};
+    return Token(name, resultType);
 }
 
-template<typename T>
-Token evaluateUnaryList(Token &listLeft, Token &operation, const T &xValue)
+enum typeofReturn : uint8_t
 {
+    NUMBER,
+    LIST,
+    VECTOR,
+};
 
+template<typename T>
+std::variant<Token, T> evaluateUnaryList(Token &listLeft, Token &operation, const T &xValue)
+{
     if(globals::error) return {};
+    if(globals::opToID.contains(operation.value()))
+    {
+        using namespace globals;
+        using enum idToOp;
+        idToOp id=globals::opToID.at(operation.value());
+        if(id==TYPEOF)
+            switch(listLeft.type())
+            {
+                case tokenType::LIST: return std::to_underlying(LIST);
+                case tokenType::LIST_FN: return std::to_underlying(LIST);
+                case tokenType::VECTOR: return std::to_underlying(VECTOR);
+                case tokenType::VEC_FN: return std::to_underlying(VECTOR);
+                default: return NAN;
+            }
+    }
     List xs{getListFromToken(listLeft)};
 
     List res;
@@ -3471,7 +3688,7 @@ Token evaluateUnaryList(Token &listLeft, Token &operation, const T &xValue)
     }
     auto name = std::format("\\{}", globals::tempLists.size());
     globals::tempLists.emplace(name, res);
-    return {name, tokenType::LIST};
+    return Token(name, listLeft.type());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -3660,6 +3877,8 @@ T evaluateUnary(Token &numberToken, Token &operation, const T &xValue)
             case CIS_SQUARED: return pow(cos(x)+T(0,1)*sin(x),2);
             case CAS: return sin(x)+cos(x);
             case CAS_SQUARED: return pow(sin(x)+cos(x),2);
+            case SWAP: return T(x.imag(),x.real());
+            case TYPEOF: return std::to_underlying(NUMBER);
 
 
             default: std::cout<<"Declared, but undefined unary operator used\n";
@@ -3823,6 +4042,7 @@ inline bool isValidName(std::string &name, bool modifyName)
     bool allDigits{true};
     for(size_t i{}; i<name.length(); i++)
     {
+        if(name[i]<0) return false;
         char c=name.at(i);
         if(!std::isdigit(c)) allDigits=false;
         if(globals::bannedNameChars.contains(c) || i>=MAX_KEYWORD_LENGTH)
